@@ -6,6 +6,16 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def _single_rank_sampling(monkeypatch):
+    # Run host renormalization kernels with the same settings as a TP1 server.
+    try:
+        from sglang.srt.layers import sampling_renorm
+    except ImportError:  # 0.5.22 imports the FlashInfer primitives directly.
+        return
+    monkeypatch.setattr(sampling_renorm, "renorm_deterministic", lambda: False)
+
+
 def _row_reference(logits, temperature, top_k, top_p, min_p=0.0,
                    *, minp_branch=False, greedy=False):
     """Explicit float64 reference on unique scores; native GPU handles cutoff ties."""
@@ -375,6 +385,11 @@ def test_target_fallback_selects_sampling_params_by_compact_request_index(kind, 
 @pytest.mark.parametrize("kind", ["linear_bias", "live_penalizer", "grammar"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_compact_logit_adjustments_match_dense_native_hook(kind, dtype, monkeypatch):
+    from sglang.srt.speculative import dflash_worker_v2
+
+    if not hasattr(dflash_worker_v2, "apply_dflash_verify_logits_adjustments"):
+        pytest.skip("Packed logit adjustments are specific to the 0.5.22 verifier")
+
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
     from sglang.srt.sampling.penaltylib.orchestrator import BatchedPenalizerOrchestrator
     from sglang.srt.sampling.penaltylib.repetition_penalty import BatchedRepetitionPenalizer
@@ -462,3 +477,44 @@ def test_seeded_filter_keeps_native_top_k_tie_semantics():
     torch.testing.assert_close(seeded, expected)
     assert torch.count_nonzero(seeded) == 2
     assert build_sparse_target(probs.log(), info, block_size=1) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer requires CUDA")
+def test_joint_top_p_one_preserves_marked_support_in_a_mixed_batch():
+    from flashinfer.sampling import top_k_top_p_sampling_from_probs, top_p_renorm_probs
+    from sglang_dspine.runtime.worker import build_dspine_target_probs
+    from sglang_dspine.sampling.sparse.target import build_sparse_target
+
+    # A sparse synthetic target row in the Qwen3 vocabulary. A separately run
+    # top-p renormalizer can discard a token with probability 0.0167 at p=1.
+    ids = [4543, 25898, 28358, 36254, 53540, 56275, 71019, 72404,
+           91069, 94964, 98755, 106708, 107483, 111775, 118642, 150343]
+    scores = [-2.171775579, -1.571619391, -2.967635632, -1.418351769,
+              -2.277652502, -3.208219528, -3.243722677, -1.50068748,
+              -2.422224283, -2.156491995, -1.966893077, -2.419434071,
+              -3.273730516, -2.410009623, -3.273858309, -3.134276152]
+    logits = torch.full((2, 151936), -torch.inf, device="cuda")
+    logits[:, ids] = torch.tensor(scores, device="cuda")
+    info = _info(2, "cuda", top_k=16)
+    info.temperatures.fill_(0.8)
+    info.top_ps[:] = torch.tensor([1.0, 0.6], device="cuda")
+    expected = (logits / 0.8).softmax(-1)
+    expected[1:] = top_p_renorm_probs(expected[1:].contiguous(), 0.6)
+    assert torch.count_nonzero(expected[1]) < len(ids)
+
+    dense = build_dspine_target_probs(
+        next_token_logits=logits, sampling_info=info, block_size=1, bs=2,
+        sampling_backend="flashinfer",
+    ).squeeze(1)
+    torch.testing.assert_close(dense, expected)
+    _reconstruct(build_sparse_target(logits, info, block_size=1), expected)
+
+    # Check the fused sampling law itself; it can draw the token lost by
+    # separate renormalization. Use the row index API to avoid copying logits.
+    with torch.random.fork_rng():
+        torch.manual_seed(1745)
+        draws = top_k_top_p_sampling_from_probs(
+            expected[:1], 16, 1.0, indices=torch.zeros(2048, dtype=torch.int32, device="cuda"),
+            filter_apply_order="joint",
+        )
+    assert (draws == 118642).any()
