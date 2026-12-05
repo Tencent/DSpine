@@ -8,6 +8,8 @@ import secrets
 from contextlib import contextmanager
 
 import torch
+
+from sglang_dspine.sampling.batch import sampling_fact, sampling_seeds, seed_field
 import triton
 import triton.language as tl
 from sglang.kernels.ops.sampling.murmur_hash import (
@@ -125,7 +127,8 @@ def seeded_batch(batch, tp=None):
     if info is None:
         yield
         return
-    original = getattr(info, "sampling_seed", None)
+    field = seed_field(info)
+    original = getattr(info, field, None)
     reqs = getattr(batch, "reqs", ())
     distributed = tp is not None and tp.enabled
     if (
@@ -151,14 +154,14 @@ def seeded_batch(batch, tp=None):
         host_seeds = torch.tensor(
             seeds, dtype=torch.int64, pin_memory=info.temperatures.is_cuda
         )
-        info.sampling_seed = host_seeds.to(info.temperatures.device, non_blocking=True)
+        setattr(info, field, host_seeds.to(info.temperatures.device, non_blocking=True))
     previous_tp = getattr(info, "_dspine_tp", _UNSET)
     if distributed:
         info._dspine_tp = tp
     try:
         yield
     finally:
-        info.sampling_seed = original
+        setattr(info, field, original)
         if distributed:
             if previous_tp is _UNSET:
                 del info._dspine_tp
@@ -181,7 +184,7 @@ def sample_prefill(probs, info, positions):
     weights = filter_target_probs(
         probs, info, 1, bs, get_exec().kernel.sampling_backend, normalize=False
     ).view(bs, vocab)
-    if getattr(info, "is_any_greedy", True):
+    if sampling_fact(info, "any_greedy", True):
         # Top-k one may retain ties. Greedy rows instead use the sampler's
         # lowest-index argmax, including the captured post-filter weights.
         greedy = info.top_ks.view(bs) <= 1
@@ -190,7 +193,7 @@ def sample_prefill(probs, info, positions):
         weights = weights.masked_fill(greedy[:, None], 0.0)
         weights.scatter_(1, tokens, selected)
     cdf = weights.cumsum(-1, dtype=torch.float64)
-    coin = seeded_uniforms(info.sampling_seed, positions.reshape(bs), 1, PREFILL)
+    coin = seeded_uniforms(sampling_seeds(info), positions.reshape(bs), 1, PREFILL)
     tokens = (
         (cdf > coin.double() * cdf[:, -1:]).to(torch.int32).argmax(-1).to(torch.int32)
     )

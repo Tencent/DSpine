@@ -15,6 +15,12 @@ class DSpineSpecAlgo(CustomSpecAlgo):
 
         return ragged_active()
 
+    def uses_block_verify(self) -> bool:
+        return True
+
+    def supports_watermark_block_verify(self) -> bool:
+        return True
+
     def is_dflash_family(self) -> bool:
         return True
 

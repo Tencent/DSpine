@@ -194,6 +194,7 @@ class _RecordingSampler:
 def _worker(sampler, block_size):
     worker = object.__new__(DSpineWorkerV2)
     worker._dspine_sampler = sampler
+    worker._dspine_tp = mock.Mock()
     worker.block_size = block_size
     worker._selector_sample = None
     worker.target_distribution = None

@@ -140,9 +140,14 @@ def register():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    native = importlib.import_module(
-        "sglang.kernels.ops.attention.fla.gdn_replayssm_spec_decode"
-    )
+    prefix = "sglang.kernels.ops.attention"
+    legacy = f"{prefix}.fla.gdn_replayssm_spec_decode"
+    try:
+        native = importlib.import_module(legacy)
+    except ModuleNotFoundError as exc:
+        if exc.name not in (legacy, f"{prefix}.fla"):
+            raise
+        native = importlib.import_module(f"{prefix}.linear.gdn_replayssm_spec_decode")
     _public = native.gdn_replayssm_spec_decode
     original = native._launch_gdn_spec
     scope = dict(
@@ -154,7 +159,7 @@ def register():
     )
     for target, hook in (
         (
-            "sglang.kernels.ops.attention.fla.gdn_replayssm_spec_decode.gdn_replayssm_spec_decode",
+            f"{native.__name__}.gdn_replayssm_spec_decode",
             around_kernel,
         ),
         ("sglang.srt.model_executor.model_runner.ModelRunner.forward", around_forward),

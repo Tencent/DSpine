@@ -94,6 +94,16 @@ sglang serve \
   --trust-remote-code
 ```
 
+For sampled watermarking, the host SGLang build must support watermark
+adjustment and commit during block verification. On such a build, use
+`--enable-watermark --watermark-algorithm gumbel` or
+`--enable-watermark --watermark-algorithm synthid` with the corresponding
+server-side `--watermark-config` file. For SynthID's eight-position verifier,
+set both `--speculative-num-draft-tokens 8` and
+`--speculative-dflash-block-size 8`. The Qwen3-8B b16 drafter can serve this
+shorter causal prefix. DSpine samples its usual proposals and verifies against
+the adjusted target distribution. This path supports colocated serving.
+
 #### Qwen3.8-27B
 
 The implementation uses [DSpark](https://github.com/deepseek-ai/DeepSpec)-based

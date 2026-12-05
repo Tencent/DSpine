@@ -27,6 +27,7 @@ from sglang_dspine.kernels import dspine as dspine_kernels
 from sglang_dspine.layers.fp8.coarse import supports_filtered_topk
 from sglang_dspine.models.dspine import DSpineDraftModel
 from sglang_dspine.runtime.tp_sync import DSpineTpCoordinator
+from sglang_dspine.sampling.batch import sampling_fact, sampling_seeds
 from sglang_dspine.sampling.random import (
     DRAFT,
     RequestRNG,
@@ -42,7 +43,7 @@ SAMPLED_POLICIES = ("sampler",)
 
 
 def _is_all_greedy(sampling_info) -> bool:
-    return sampling_info is None or sampling_info.is_all_greedy
+    return sampling_info is None or sampling_fact(sampling_info, "all_greedy")
 
 
 def unwrap_lora_layer(module):
@@ -246,8 +247,13 @@ class DSpineDraftSampler:
         self.min_p[:bs].copy_(sampling_info.min_ps.view(-1)[:bs].to(torch.float32))
         self.greedy[:bs].copy_((top_ks <= 1).to(torch.int32))
 
+    # SGLang's block sampler calls the staging operation prepare_step.
+    prepare_step = stage_sampling_params
+
     @torch.no_grad()
-    def __call__(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> None:
+    def __call__(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor, req_pool_indices=None
+    ) -> None:
         """Capture-safe part: candidates, the greedy chain, and the state copy.  hidden_states
         [bs*T, H] is the draft forward's output; input_ids [bs*T] the block ids (anchor first)."""
         (m, h) = hidden_states.shape
@@ -458,7 +464,7 @@ def build_dspine_target_probs(
         rows_per_request=t,
     ).to(torch.float32)
     filtered = filter_target_probs(probs, sampling_info, t, bs, sampling_backend)
-    if getattr(sampling_info, "is_any_greedy", False):
+    if sampling_fact(sampling_info, "any_greedy"):
         # Native mixed-batch greedy rows use argmax, including its tie rule;
         # top-k=1 filtering alone can keep several equal-probability tokens.
         flat = filtered.reshape(bs * t, -1)
@@ -471,9 +477,9 @@ def build_dspine_target_probs(
 
 
 def filter_target_probs(probs, sampling_info, t, bs, sampling_backend, normalize=True):
-    need_k = bool(sampling_info.need_top_k_sampling)
-    need_p = bool(sampling_info.need_top_p_sampling)
-    need_min_p = bool(sampling_info.need_min_p_sampling)
+    need_k = sampling_fact(sampling_info, "need_top_k")
+    need_p = sampling_fact(sampling_info, "need_top_p")
+    need_min_p = sampling_fact(sampling_info, "need_min_p")
     if not (need_k or need_p or need_min_p):
         return probs.view(bs, t, -1)
     top_ks = torch.repeat_interleave(sampling_info.top_ks.view(-1), t)
@@ -771,7 +777,25 @@ class DSpineWorkerV2(DFlashWorkerV2):
             and controller.in_round
             and (controller.active < controller.full)
         ):
-            result = controller.accept(**kwargs)
+            result = controller.accept(
+                candidates=kwargs["candidates"],
+                next_token_logits=kwargs["next_token_logits"],
+                sampling_info=kwargs["sampling_info"],
+                draft_input=kwargs["draft_input"],
+                prefix_lens=kwargs["prefix_lens"],
+                bs=kwargs["bs"],
+            )
+            if hasattr(kwargs["sampling_info"], "facts"):
+                from sglang.srt.sampling.verify_accept import BlockAccept
+
+                correct, lengths, bonus, tokens, new_lengths = result
+                result = BlockAccept(
+                    num_correct_drafts=correct,
+                    accept_lens=lengths,
+                    bonus_tokens=bonus,
+                    tokens=tokens,
+                    new_seq_lens=new_lengths,
+                )
         else:
             result = super()._accept_block(**kwargs)
             if self._selector_sample is not None:
@@ -792,9 +816,24 @@ class DSpineWorkerV2(DFlashWorkerV2):
             # Native DFlash already synchronizes before committing. Caps/ragged
             # bypass it; env-disabled sites and post-sync simulation also need
             # mandatory agreement. Share their existing buffers without recommit.
-            tp.sync_accept(*result)
+            if hasattr(result, "num_correct_drafts"):
+                tp.sync_accept(
+                    result.num_correct_drafts,
+                    result.accept_lens,
+                    result.bonus_tokens,
+                    result.tokens,
+                    result.new_seq_lens,
+                    result.cap_trim_lens,
+                )
+            else:
+                tp.sync_accept(*result)
         if controller is not None and hasattr(controller, "observe"):
-            controller.observe(result[0])
+            correct = (
+                result.num_correct_drafts
+                if hasattr(result, "num_correct_drafts")
+                else result[0]
+            )
+            controller.observe(correct)
         return result
 
     def _measure_sampling_peak(self, *, candidates, target_logits, sampling_info):
@@ -974,7 +1013,8 @@ class DSpineWorkerV2(DFlashWorkerV2):
         q_rows: torch.Tensor,
         sampling_info,
         draft_input,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        cutoff_verify_lens=None,
+    ):
         # q must be the distribution this round's drafts were drawn from; a round whose sampled
         # chain never ran (e.g. a draft graph replayed by another runner class) would verify
         # greedy drafts against a stale q.
@@ -982,13 +1022,20 @@ class DSpineWorkerV2(DFlashWorkerV2):
             raise RuntimeError(
                 "DSPINE sampled verify reached without this round's sampled draft chain"
             )
-        return self._dspine_verify(
+        if cutoff_verify_lens is not None:
+            raise ValueError(
+                "DSPINE verification widths must come from its own SPS planner"
+            )
+        correct, bonus = self._dspine_verify(
             candidates=candidates,
             next_token_logits=next_token_logits,
             candidate_ids=candidate_ids,
             q_rows=q_rows,
             sampling_info=sampling_info,
         )
+        if hasattr(sampling_info, "facts"):
+            return correct, bonus, torch.zeros_like(correct)
+        return correct, bonus
 
     def _validate_phase1_sampling_support(self, batch) -> None:
         """Stage sampler state before each draft forward."""
@@ -998,7 +1045,7 @@ class DSpineWorkerV2(DFlashWorkerV2):
         if mode.is_extend() or batch.is_extend_in_batch or mode.is_idle():
             return
         self._dspine_sampler.random.stage(
-            getattr(sampling_info, "sampling_seed", None) if sampled else None,
+            sampling_seeds(sampling_info) if sampled else None,
             batch.seq_lens,
         )
         self._dspine_sampler.stage_sampling_params(
