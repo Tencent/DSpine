@@ -511,7 +511,11 @@ def filter_target_probs(probs, sampling_info, t, bs, sampling_backend, normalize
             if need_k:
                 keep = _dflash_top_k_renorm_prob(probs, top_ks) > 0
             if need_p:
-                in_nucleus = _dflash_top_p_renorm_prob(probs, top_ps) > 0
+                # FlashInfer's joint draw treats p=1 as identity. The standalone
+                # renormalizer can drop positive mass from a sparse probability row.
+                in_nucleus = (top_ps[:, None] >= 1) | (
+                    _dflash_top_p_renorm_prob(probs, top_ps) > 0
+                )
                 keep = in_nucleus if keep is None else keep.logical_and_(in_nucleus)
             probs = probs.masked_fill(~keep, 0.0)
     else:

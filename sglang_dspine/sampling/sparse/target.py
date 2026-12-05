@@ -141,7 +141,9 @@ def build_sparse_target(logits, info, *, row_to_request=None, row_offsets=None,
         # Padding avoids vector-tail assumptions in the native CUDA primitive.
         padded_width = max(triton.next_power_of_2(width), triton.next_power_of_2(capacity))
         small = torch.nn.functional.pad(top_p, (0, padded_width - width))
-        nucleus = top_p_renorm_probs(small, top_ps)
+        nucleus = torch.where(
+            top_ps[:, None] >= 1, small, top_p_renorm_probs(small, top_ps)
+        )
         if padded_width != width:
             top_ids = torch.nn.functional.pad(top_ids, (0, padded_width - width), value=2147483647)
             top_p = small
