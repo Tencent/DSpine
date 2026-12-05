@@ -518,3 +518,19 @@ def test_joint_top_p_one_preserves_marked_support_in_a_mixed_batch():
             filter_apply_order="joint",
         )
     assert (draws == 118642).any()
+
+    # In a mixed min-p launch the native sequential sampler uses the host's
+    # request-filter marker on prefiltered rows, and still filters the control.
+    try:
+        from sglang.srt.layers import sampling_renorm
+    except ImportError:
+        return
+    if hasattr(sampling_renorm, "request_top_p_renorm"):
+        info.request_filters_applied = True
+        info.facts = SimpleNamespace(need_top_k=True, need_top_p=True, need_min_p=True)
+        info.min_ps[1] = 0.1
+        dense = build_dspine_target_probs(
+            next_token_logits=logits, sampling_info=info, block_size=1, bs=2,
+            sampling_backend="flashinfer",
+        ).squeeze(1)
+        torch.testing.assert_close(dense, expected)

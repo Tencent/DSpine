@@ -498,7 +498,14 @@ def filter_target_probs(probs, sampling_info, t, bs, sampling_backend, normalize
     elif sampling_backend == "flashinfer":
         if need_min_p:
             if hasattr(sampling_info, "facts"):
-                probs = _dflash_top_p_renorm_prob(probs, top_ps)
+                if getattr(sampling_info, "request_filters_applied", False):
+                    from sglang.srt.layers.sampling_renorm import request_top_p_renorm
+
+                    probs = request_top_p_renorm(
+                        probs, top_ps, sampling_info, _dflash_top_p_renorm_prob
+                    )
+                else:
+                    probs = _dflash_top_p_renorm_prob(probs, top_ps)
                 probs = _dflash_top_k_renorm_prob(probs, top_ks)
             else:  # 0.5.22 applies top-p to the top-k-renormalized distribution.
                 probs = _dflash_top_k_renorm_prob(probs, top_ks)
