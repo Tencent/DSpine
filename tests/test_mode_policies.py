@@ -118,3 +118,20 @@ def test_profile_rejects_unknown_mode(tmp_path):
     path.write_text(json.dumps({"format": "dspine-sps-v2", "hardware": {}, "policy": {}, "mode_policies": {"temperature_0.7": {}}}))
     with pytest.raises(ValueError, match="mode_policies"):
         SpsPolicy.load_with_modes(path, {})
+
+
+def test_marked_round_uses_full_target_rows(monkeypatch, tmp_path):
+    caps, _, _ = controller(
+        monkeypatch, tmp_path, modes={"sampled": SpsPolicy(token_budgets={3: 16})}
+    )
+    sampled = batch(False)
+    sampled.sampling_info = SimpleNamespace(
+        facts=SimpleNamespace(all_greedy=False, any_greedy=False, edits_logits=True)
+    )
+    caps.begin(sampled)
+    assert not caps.in_round and not caps.ragged_round
+    assert caps.active == caps.full
+
+    sampled.sampling_info.facts.edits_logits = False
+    caps.begin(sampled)
+    assert caps.ragged_round and not caps.compact_round

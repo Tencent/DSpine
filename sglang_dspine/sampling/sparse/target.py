@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang_dspine.sampling.batch import effective_sampling_backend, sampling_fact
+
 
 @dataclass
 class SparseTarget:
@@ -103,10 +105,10 @@ def build_sparse_target(logits, info, *, row_to_request=None, row_offsets=None,
     verify_lens is accepted for the shared caller contract; row mapping alone
     determines this producer's rows.
     """
-    max_k = getattr(info, "max_top_k", None)
-    if (sampling_backend != "flashinfer"
-            or getattr(info, "need_min_p_sampling", False)
-            or getattr(info, "is_any_greedy", False)
+    max_k = sampling_fact(info, "max_top_k", None)
+    if (effective_sampling_backend(info, sampling_backend) != "flashinfer"
+            or sampling_fact(info, "need_min_p")
+            or sampling_fact(info, "any_greedy")
             or not isinstance(max_k, int) or not 1 <= max_k <= capacity):
         return None
     if logits.ndim != 2 or capacity < 1:
@@ -139,7 +141,9 @@ def build_sparse_target(logits, info, *, row_to_request=None, row_offsets=None,
         # Padding avoids vector-tail assumptions in the native CUDA primitive.
         padded_width = max(triton.next_power_of_2(width), triton.next_power_of_2(capacity))
         small = torch.nn.functional.pad(top_p, (0, padded_width - width))
-        nucleus = top_p_renorm_probs(small, top_ps)
+        nucleus = torch.where(
+            top_ps[:, None] >= 1, small, top_p_renorm_probs(small, top_ps)
+        )
         if padded_width != width:
             top_ids = torch.nn.functional.pad(top_ids, (0, padded_width - width), value=2147483647)
             top_p = small

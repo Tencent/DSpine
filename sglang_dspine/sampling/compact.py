@@ -6,6 +6,8 @@ import torch
 def can_keep_compact(info):
     return (
         info is not None
+        # The block-verification API consumes full [B, T] target row offsets.
+        and not hasattr(info, "facts")
         and not getattr(info, "has_custom_logit_processor", False)
         and getattr(info, "sampling_mask_batch_indices", None) is None
     )

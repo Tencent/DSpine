@@ -4,6 +4,7 @@ import copy
 
 import torch
 
+from sglang_dspine.sampling.batch import sampling_fact
 from sglang_dspine.sampling.sparse import accept
 
 
@@ -76,10 +77,8 @@ class TargetDistribution:
         # Unfiltered p is already dense: retain sparse q without scanning and
         # compressing a support that will overflow. Filtered supports may pack.
         filtered = any(
-            getattr(sampling_info, name)
-            for name in (
-                "need_top_k_sampling", "need_top_p_sampling", "need_min_p_sampling"
-            )
+            sampling_fact(sampling_info, name)
+            for name in ("need_top_k", "need_top_p", "need_min_p")
         )
         packed = (
             sparse.packed if sparse is not None

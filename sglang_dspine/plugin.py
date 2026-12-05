@@ -1,5 +1,6 @@
 """One plugin entry point for DSpine on SGLang 0.5.22."""
 
+from sglang_dspine.sampling.batch import sampling_seeds
 from sglang_dspine.spec import (
     ALGORITHM,
     DSpineSpecAlgo,
@@ -65,7 +66,7 @@ def around_seeded_sampler(
 
     if (
         is_dspine(get_spec().speculative_algorithm or "")
-        and sampling_info.sampling_seed is not None
+        and sampling_seeds(sampling_info) is not None
     ):
         from sglang_dspine.sampling.random import sample_prefill
 

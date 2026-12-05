@@ -12,6 +12,22 @@ from sglang_dspine.runtime.tp_sync import DSpineTpCoordinator
 from sglang_dspine.runtime.worker import DSpineWorkerV2
 
 
+_BLOCK_ACCEPT = hasattr(dflash, "block_accept_tokens")
+_COMMIT = "block_accept_tokens" if _BLOCK_ACCEPT else "_commit_accept"
+
+
+def _buffers(result):
+    if _BLOCK_ACCEPT:
+        return (
+            result.num_correct_drafts,
+            result.accept_lens,
+            result.bonus_tokens,
+            result.tokens,
+            result.new_seq_lens,
+        )
+    return result
+
+
 class _Group:
     """Replay the leader's actual broadcast payloads on a divergent follower."""
 
@@ -48,12 +64,17 @@ def _worker(group):
 
 def _inputs(rank, sampled=False):
     predictions = [[1, 2, 11, 12], [4, 5, 6, 13]] if rank == 0 else [[7] * 4] * 2
+    info = SimpleNamespace(is_all_greedy=not sampled)
+    if _BLOCK_ACCEPT:
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        info = SimpleNamespace(facts=SamplingFacts(all_greedy=not sampled))
     return dict(
         candidates=torch.tensor([[8, 1, 2, 3], [9, 4, 5, 6]]),
         next_token_logits=torch.nn.functional.one_hot(
             torch.tensor(predictions).flatten(), 16
         ).float(),
-        sampling_info=SimpleNamespace(is_all_greedy=not sampled),
+        sampling_info=info,
         draft_input=SimpleNamespace(max_top_k=4, uniform_top_k_value=4),
         prefix_lens=torch.tensor([2**40, 2**40 + 32]),
         bs=2,
@@ -103,13 +124,25 @@ def test_real_parent_accepts_once_and_reuses_native_sync(monkeypatch, sync, mode
                 side_effect=worker._accept_sampled_round,
             ),
             patch.object(
-                dflash, "_commit_accept", wraps=dflash._commit_accept
+                dflash, _COMMIT, wraps=getattr(dflash, _COMMIT)
             ) as commit,
         ):
             result = worker._accept_block(**inputs)
         assert commit.call_count == 1
-        # Parent eager-path sequence calculation stays deferred.
-        assert result[4] is None
+        if _BLOCK_ACCEPT:
+            assert result.accept_mask().tolist() == [
+                [True, True, True, False],
+                [True, True, True, True],
+            ]
+            assert result.tokens[0, :3].tolist() == [1, 2, 11]
+            assert result.tokens[1, :4].tolist() == [4, 5, 6, 13]
+            assert torch.equal(result.new_seq_lens, inputs["prefix_lens"] + result.accept_lens)
+            if mode == "selector":
+                assert result.cap_trim_lens.tolist() == [0, 0]
+        else:
+            # The release defers new sequence lengths to the parent.
+            assert result[4] is None
+        result = _buffers(result)
         assert result[0].dtype == result[1].dtype == torch.int32
         assert result[2].dtype == result[3].dtype == torch.int64
         if sampled:
@@ -123,7 +156,8 @@ def test_real_parent_accepts_once_and_reuses_native_sync(monkeypatch, sync, mode
                 == worker._dspine_sampler.candidate_out.data_ptr()
             )
         native_enabled = sync == "all" or (sync == "rng" and sampled)
-        assert group.calls == (2 if sampled and native_enabled else 1)
+        expected_broadcasts = 3 if _BLOCK_ACCEPT and mode == "selector" else 2
+        assert group.calls == (expected_broadcasts if sampled and native_enabled else 1)
         assert bool(worker._dspine_tp._accept_packets) == (not native_enabled)
         results.append(result)
     for leader, follower in zip(*results):
@@ -162,10 +196,10 @@ def test_bypassed_accept_syncs_final_native_buffers_in_place(monkeypatch, sync, 
             before = [(value.data_ptr(), value.dtype) for value in result]
             controller.accept = Mock(return_value=result)
             with patch.object(
-                dflash, "_commit_accept", side_effect=AssertionError("recommit")
+                dflash, _COMMIT, side_effect=AssertionError("recommit")
             ):
                 actual = worker._accept_block(**inputs)
-            assert actual is result
+            actual = _buffers(actual)
             assert before == [(value.data_ptr(), value.dtype) for value in actual]
             assert controller.observe.call_args.args[0] is accept
             assert accept.tolist() == [1, 2]

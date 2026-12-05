@@ -6,7 +6,9 @@
 
 import secrets
 from contextlib import contextmanager
+from contextvars import ContextVar
 
+import msgspec
 import torch
 import triton
 import triton.language as tl
@@ -15,8 +17,10 @@ from sglang.kernels.ops.sampling.murmur_hash import (
     murmur3_mix,
 )
 
+from sglang_dspine.sampling.batch import sampling_fact, sampling_seeds, seed_field
+
 DRAFT, ACCEPT, BONUS, PREFILL = range(4)
-_UNSET = object()
+_prefill_tp = ContextVar("dspine_prefill_tp", default=None)
 
 
 def _cpu_uniforms(seeds, positions, width, stream):
@@ -125,9 +129,11 @@ def seeded_batch(batch, tp=None):
     if info is None:
         yield
         return
-    original = getattr(info, "sampling_seed", None)
+    field = seed_field(info)
+    original = getattr(info, field, None)
     reqs = getattr(batch, "reqs", ())
     distributed = tp is not None and tp.enabled
+    facts = getattr(info, "facts", None)
     if (
         original is None
         and reqs
@@ -151,24 +157,18 @@ def seeded_batch(batch, tp=None):
         host_seeds = torch.tensor(
             seeds, dtype=torch.int64, pin_memory=info.temperatures.is_cuda
         )
-        info.sampling_seed = host_seeds.to(info.temperatures.device, non_blocking=True)
-    previous_tp = getattr(info, "_dspine_tp", _UNSET)
-    if distributed:
-        info._dspine_tp = tp
+        setattr(info, field, host_seeds.to(info.temperatures.device, non_blocking=True))
+        if facts is not None:
+            info.facts = msgspec.structs.replace(facts, seeded=True)
+    # Filtering just the watermarked rows can copy sampling_info before prefill.
+    token = _prefill_tp.set(tp if distributed else None)
     try:
         yield
     finally:
-        info.sampling_seed = original
-        if distributed:
-            if previous_tp is _UNSET:
-                del info._dspine_tp
-            else:
-                info._dspine_tp = previous_tp
-
-
-def sync_prefill_tokens(tokens, info):
-    tp = getattr(info, "_dspine_tp", None)
-    return tokens if tp is None else tp.sync_tensor(tokens)
+        setattr(info, field, original)
+        if facts is not None:
+            info.facts = facts
+        _prefill_tp.reset(token)
 
 
 def sample_prefill(probs, info, positions):
@@ -181,7 +181,7 @@ def sample_prefill(probs, info, positions):
     weights = filter_target_probs(
         probs, info, 1, bs, get_exec().kernel.sampling_backend, normalize=False
     ).view(bs, vocab)
-    if getattr(info, "is_any_greedy", True):
+    if sampling_fact(info, "any_greedy", True):
         # Top-k one may retain ties. Greedy rows instead use the sampler's
         # lowest-index argmax, including the captured post-filter weights.
         greedy = info.top_ks.view(bs) <= 1
@@ -190,11 +190,13 @@ def sample_prefill(probs, info, positions):
         weights = weights.masked_fill(greedy[:, None], 0.0)
         weights.scatter_(1, tokens, selected)
     cdf = weights.cumsum(-1, dtype=torch.float64)
-    coin = seeded_uniforms(info.sampling_seed, positions.reshape(bs), 1, PREFILL)
+    coin = seeded_uniforms(sampling_seeds(info), positions.reshape(bs), 1, PREFILL)
     tokens = (
         (cdf > coin.double() * cdf[:, -1:]).to(torch.int32).argmax(-1).to(torch.int32)
     )
-    tokens = sync_prefill_tokens(tokens, info)
+    tp = _prefill_tp.get()
+    if tp is not None:
+        tokens = tp.sync_tensor(tokens)
     capture = None
     indices = getattr(info, "sampling_mask_batch_indices", None)
     if indices is not None:

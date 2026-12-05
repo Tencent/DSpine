@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang_dspine.sampling.batch import sampling_fact
+
 logger = logging.getLogger(__name__)
 
 
@@ -183,21 +185,25 @@ class VerifyCaps:
         greedy = (
             batch is None
             or batch.sampling_info is None
-            or batch.sampling_info.is_all_greedy
+            or sampling_fact(batch.sampling_info, "all_greedy")
         )
         self.sampled_round = not greedy
         self.policy = self.policy_for_mode("greedy" if greedy else "sampled")
         sampled_eligible = (
             self.sampled_dynamic
             and batch is not None
-            and (not getattr(batch.sampling_info, "is_any_greedy", True))
+            and (not sampling_fact(batch.sampling_info, "any_greedy", True))
             and (not _has_duplicate_explicit_seeds(batch))
         )
         enabled = (
             batch is not None
             and batch.forward_mode.is_decode()
             and (greedy or sampled_eligible)
-            and (not batch.has_grammar)
+            # The host adjusts and commits marked target rows by their full-block offsets.
+            and not getattr(
+                getattr(batch.sampling_info, "facts", None), "edits_logits", False
+            )
+            and not getattr(batch, "has_grammar", False)
             and (not batch.return_logprob)
         )
         self.in_round = bool(enabled)
@@ -403,13 +409,16 @@ def around_target(original, target_worker, *args, **kwargs):
 
 def register_verify_cap_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    from sglang_dspine.sampling.compact import around_verify_logits_adjustments
+    from sglang.srt.speculative import dflash_worker_v2
 
-    HookRegistry.register(
-        "sglang.srt.speculative.dflash_worker_v2.apply_dflash_verify_logits_adjustments",
-        around_verify_logits_adjustments,
-        HookType.AROUND,
-    )
+    if hasattr(dflash_worker_v2, "apply_dflash_verify_logits_adjustments"):
+        from sglang_dspine.sampling.compact import around_verify_logits_adjustments
+
+        HookRegistry.register(
+            "sglang.srt.speculative.dflash_worker_v2.apply_dflash_verify_logits_adjustments",
+            around_verify_logits_adjustments,
+            HookType.AROUND,
+        )
 
     HookRegistry.register(
         "sglang.srt.speculative.dflash_info.DFlashVerifyInput.prepare_for_verify",
