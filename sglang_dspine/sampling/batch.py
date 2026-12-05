@@ -23,3 +23,10 @@ def seed_field(info):
 
 def sampling_seeds(info):
     return getattr(info, seed_field(info), None)
+
+
+def effective_sampling_backend(info, configured):
+    # SGLang's block-verification API uses the PyTorch filter for seeded rows.
+    if hasattr(info, "facts") and sampling_seeds(info) is not None:
+        return "pytorch"
+    return configured

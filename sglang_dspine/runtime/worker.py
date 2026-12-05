@@ -27,7 +27,11 @@ from sglang_dspine.kernels import dspine as dspine_kernels
 from sglang_dspine.layers.fp8.coarse import supports_filtered_topk
 from sglang_dspine.models.dspine import DSpineDraftModel
 from sglang_dspine.runtime.tp_sync import DSpineTpCoordinator
-from sglang_dspine.sampling.batch import sampling_fact, sampling_seeds
+from sglang_dspine.sampling.batch import (
+    effective_sampling_backend,
+    sampling_fact,
+    sampling_seeds,
+)
 from sglang_dspine.sampling.random import (
     DRAFT,
     RequestRNG,
@@ -452,8 +456,8 @@ def build_dspine_target_probs(
       flashinfer, min-p off: joint top-k / top-p (the sampler's filter_apply_order="joint"): the
           support is the top_k_renorm_prob support AND the top_p_renorm_prob support, both taken
           on the unfiltered probs -- the same primitives the sampler's own mask capture uses;
-      flashinfer, min-p on: top_k_renorm_prob -> top_p_renorm_prob -> keep p >= min_p * max p
-          (the sampler's sequential min-p branch);
+      flashinfer, min-p on: apply the host sampler's sequential filters, then
+          keep p >= min_p * max p;
       pytorch: the filtered weights of top_k_top_p_min_p_sampling_from_probs_torch
           (_torch_backend_filtered_probs).
     Rejection sampling against this p makes the committed tokens follow non-speculative sampling."""
@@ -485,6 +489,7 @@ def filter_target_probs(probs, sampling_info, t, bs, sampling_backend, normalize
     top_ks = torch.repeat_interleave(sampling_info.top_ks.view(-1), t)
     top_ps = torch.repeat_interleave(sampling_info.top_ps.view(-1), t)
     min_ps = torch.repeat_interleave(sampling_info.min_ps.view(-1), t)
+    sampling_backend = effective_sampling_backend(sampling_info, sampling_backend)
     if sampling_backend == "pytorch":
         (weights, token_ids) = _torch_backend_filtered_probs(
             probs, top_ks, top_ps, min_ps, need_min_p
@@ -492,8 +497,12 @@ def filter_target_probs(probs, sampling_info, t, bs, sampling_backend, normalize
         probs = torch.zeros_like(probs).scatter_(-1, token_ids.long(), weights)
     elif sampling_backend == "flashinfer":
         if need_min_p:
-            probs = _dflash_top_k_renorm_prob(probs, top_ks)
-            probs = _dflash_top_p_renorm_prob(probs, top_ps)
+            if hasattr(sampling_info, "facts"):
+                probs = _dflash_top_p_renorm_prob(probs, top_ps)
+                probs = _dflash_top_k_renorm_prob(probs, top_ks)
+            else:  # 0.5.22 applies top-p to the top-k-renormalized distribution.
+                probs = _dflash_top_k_renorm_prob(probs, top_ks)
+                probs = _dflash_top_p_renorm_prob(probs, top_ps)
             probs = probs.masked_fill(
                 probs < probs.amax(dim=-1, keepdim=True) * min_ps.view(-1, 1), 0.0
             )

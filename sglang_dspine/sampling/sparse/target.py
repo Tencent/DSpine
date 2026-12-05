@@ -12,7 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang_dspine.sampling.batch import sampling_fact
+from sglang_dspine.sampling.batch import effective_sampling_backend, sampling_fact
 
 
 @dataclass
@@ -106,7 +106,7 @@ def build_sparse_target(logits, info, *, row_to_request=None, row_offsets=None,
     determines this producer's rows.
     """
     max_k = sampling_fact(info, "max_top_k", None)
-    if (sampling_backend != "flashinfer"
+    if (effective_sampling_backend(info, sampling_backend) != "flashinfer"
             or sampling_fact(info, "need_min_p")
             or sampling_fact(info, "any_greedy")
             or not isinstance(max_k, int) or not 1 <= max_k <= capacity):

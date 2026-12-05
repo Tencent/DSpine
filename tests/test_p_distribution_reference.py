@@ -423,3 +423,42 @@ def test_compact_logit_adjustments_match_dense_native_hook(kind, dtype, monkeypa
     around_verify_logits_adjustments(unexpected_dense,
         next_token_logits=fallback, sampling_info=info, draft_token_num=width)
     assert torch.equal(fallback, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer requires CUDA")
+def test_min_p_uses_the_host_sampler_filter_order(monkeypatch):
+    from flashinfer.sampling import top_k_renorm_probs, top_p_renorm_probs
+
+    from sglang_dspine.runtime import worker
+
+    monkeypatch.setattr(worker, "_dflash_top_k_renorm_prob", top_k_renorm_probs)
+    monkeypatch.setattr(worker, "_dflash_top_p_renorm_prob", top_p_renorm_probs)
+    filter_target_probs = worker.filter_target_probs
+
+    probs = torch.tensor([[0.4, 0.3, 0.2, 0.1]], device="cuda")
+    info = _info(1, "cuda", minp=True, top_k=2)
+    info.top_ps.fill_(0.55)
+    info.min_ps.fill_(0.1)
+    old = filter_target_probs(probs.clone(), info, 1, 1, "flashinfer")
+    torch.testing.assert_close(old.flatten(), probs.new_tensor([1, 0, 0, 0]))
+
+    info.facts = SimpleNamespace(need_top_k=True, need_top_p=True, need_min_p=True)
+    new = filter_target_probs(probs.clone(), info, 1, 1, "flashinfer")
+    torch.testing.assert_close(new.flatten(), probs.new_tensor([4 / 7, 3 / 7, 0, 0]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer requires CUDA")
+def test_seeded_filter_keeps_native_top_k_tie_semantics():
+    from sglang_dspine.runtime.worker import filter_target_probs
+    from sglang_dspine.sampling.sparse.target import build_sparse_target
+
+    probs = torch.tensor([[0.3, 0.3, 0.3, 0.1]], device="cuda")
+    info = _info(1, "cuda", top_k=2)
+    info.top_ps.fill_(1.0)
+    info.facts = SimpleNamespace(need_top_k=True, max_top_k=2)
+    info.sampling_seeds = torch.tensor([7], device="cuda")
+    seeded = filter_target_probs(probs.clone(), info, 1, 1, "flashinfer")
+    expected = filter_target_probs(probs.clone(), info, 1, 1, "pytorch")
+    torch.testing.assert_close(seeded, expected)
+    assert torch.count_nonzero(seeded) == 2
+    assert build_sparse_target(probs.log(), info, block_size=1) is None

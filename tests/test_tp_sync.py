@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,10 +24,16 @@ from sglang_dspine.sampling.random import (
     RequestRNG,
     seeded_batch,
     seeded_uniforms,
-    sync_prefill_tokens,
+    sample_prefill,
     verification_uniforms,
 )
 from sglang_dspine.verification.sps import device_plan
+
+
+@dataclass
+class _SamplingInfo:
+    sampling_seed: torch.Tensor | None
+    temperatures: torch.Tensor
 
 
 class _GlooBatchGroup:
@@ -54,7 +61,7 @@ def _req(seed=None):
 def _batch(reqs):
     return SimpleNamespace(
         reqs=reqs,
-        sampling_info=SimpleNamespace(
+        sampling_info=_SamplingInfo(
             sampling_seed=None, temperatures=torch.ones(len(reqs), 1)
         ),
     )
@@ -84,18 +91,16 @@ def _distributed_worker(rank, rendezvous, receipt_dir):
         reqs = [_req(), _req()]
         batch = _batch(reqs)
         with patch(
-            "sglang_dspine.runtime.tp_sync.secrets.randbits",
-            side_effect=make_seed,
+            "sglang_dspine.runtime.tp_sync.secrets",
+            SimpleNamespace(randbits=make_seed),
         ):
             with seeded_batch(batch, tp):
-                assert batch.sampling_info._dspine_tp is tp
                 assert batch.sampling_info.sampling_seed.tolist() == [101, 202]
                 rng.stage(batch.sampling_info.sampling_seed, torch.tensor([8, 31]))
                 _equal_on_ranks(rng.draw(3, DRAFT))
                 _equal_on_ranks(rng.draw(3, ACCEPT))
                 _equal_on_ranks(rng.draw(1, PREFILL))
             assert batch.sampling_info.sampling_seed is None
-            assert not hasattr(batch.sampling_info, "_dspine_tp")
             mixed = _batch([_req(99), _req(), reqs[0]])
             with seeded_batch(mixed, tp):
                 assert mixed.sampling_info.sampling_seed.tolist() == [99, 303, 101]
@@ -116,7 +121,14 @@ def _distributed_worker(rank, rendezvous, receipt_dir):
                 cdf = torch.cat((p0, torch.ones_like(p0)), dim=1)
                 local_tokens = (cdf > coin).int().argmax(-1).int()
                 assert local_tokens.tolist() == [rank] * 3
-                anchors = sync_prefill_tokens(local_tokens, mixed.sampling_info)
+                # SGLang copies the metadata after filtering marked rows in a mixed batch.
+                copied = replace(mixed.sampling_info)
+                copied.is_any_greedy = False
+                config = SimpleNamespace(kernel=SimpleNamespace(sampling_backend="flashinfer"))
+                with patch("sglang.srt.runtime_context.get_exec", return_value=config):
+                    anchors, _ = sample_prefill(
+                        torch.cat((p0, 1 - p0), dim=1), copied, torch.tensor([3, 5, 8])
+                    )
                 assert anchors.tolist() == [1] * 3
             assert mixed.sampling_info.sampling_seed is None
             with (
@@ -239,9 +251,6 @@ class TestDSpineTp(unittest.TestCase):
         batch = _batch([_req(5)])
         original = torch.tensor([5])
         batch.sampling_info.sampling_seed = original
-        previous_tp = object()
-        batch.sampling_info._dspine_tp = previous_tp
         with seeded_batch(batch, SimpleNamespace(enabled=True)):
             self.assertIs(batch.sampling_info.sampling_seed, original)
         self.assertIs(batch.sampling_info.sampling_seed, original)
-        self.assertIs(batch.sampling_info._dspine_tp, previous_tp)
