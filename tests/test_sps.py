@@ -80,10 +80,18 @@ def test_profile_is_bound_to_hardware_and_uses_its_measured_widths(tmp_path):
 
 def test_legacy_profile_only_profiles_its_original_batches(tmp_path):
     path = tmp_path / "legacy.json"
-    path.write_text(json.dumps({
-        "format": "dspine-sps-v1", "hardware": {},
-        "policy": {"uniform_widths": [16, 16, 12, 12, 8, 8, 8], "batch8_tokens": 64},
-    }))
+    path.write_text(
+        json.dumps(
+            {
+                "format": "dspine-sps-v1",
+                "hardware": {},
+                "policy": {
+                    "uniform_widths": [16, 16, 12, 12, 8, 8, 8],
+                    "batch8_tokens": 64,
+                },
+            }
+        )
+    )
     policy = SpsPolicy.load(path, {})
     assert policy.width(3) == 12 and policy.budget(8) == 64
     assert policy.width(9) == 16 and policy.budget(9) == 144
@@ -92,7 +100,18 @@ def test_legacy_profile_only_profiles_its_original_batches(tmp_path):
 def test_selects_wall_throughput_independently_for_each_batch_size():
     module = tuner()
     rows = [
-        {"batch_size": b, "width": w, "token_budget": 64 if (b, w) == (17, 4) else b * w, "tokens_per_second": s}
+        {
+            "batch_size": b,
+            "width": w,
+            "token_budget": 64 if (b, w) == (17, 4) else b * w,
+            "tokens_per_second": s,
+            "status": "PASS",
+            "speculative_verification_observed": True,
+            "rounds": [
+                {"repeat": r, "requests": 4, "jobs_sha256": "x", "tokens_per_second": s}
+                for r in range(2)
+            ],
+        }
         for b, w, s in [
             (1, 12, 90),
             (1, 16, 100),
@@ -113,7 +132,15 @@ def test_selects_wall_throughput_independently_for_each_batch_size():
 
 def test_tuner_maps_arbitrary_batches_to_actual_native_token_tiers():
     module = tuner()
-    info = {"speculative_num_draft_tokens": 16, "cuda_graph_config": {"decode": {"backend": "full", "bs": [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20]}}}
+    info = {
+        "speculative_num_draft_tokens": 16,
+        "cuda_graph_config": {
+            "decode": {
+                "backend": "full",
+                "bs": [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20],
+            }
+        },
+    }
     grid = module.native_token_grid(info)
     assert grid == [16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 288, 320]
     assert module.candidate_budgets([3, 7, 17], 12, grid) == {3: 32, 7: 80, 17: 192}
@@ -122,19 +149,36 @@ def test_tuner_maps_arbitrary_batches_to_actual_native_token_tiers():
     assert module.candidate_budgets([17], 4, [16]) == {17: 272}
     assert module.candidate_budgets([17], 12, [16, 32, 64, 128, 256]) == {17: 272}
     # There is no interpolation to unprofiled batch sizes.
-    assert SpsPolicy(token_budgets=module.candidate_budgets([3], 12, grid)).budget(7) == 112
+    assert (
+        SpsPolicy(token_budgets=module.candidate_budgets([3], 12, grid)).budget(7)
+        == 112
+    )
 
 
-@pytest.mark.parametrize("info", [
-    {},
-    {"speculative_num_draft_tokens": 16},
-    {"speculative_num_draft_tokens": 16, "cuda_graph_config": {"decode": {"backend": "disabled", "bs": [1, 2, 4]}}},
-    {"speculative_num_draft_tokens": 16, "disable_decode_cuda_graph": True, "cuda_graph_config": {"decode": {"backend": "full", "bs": [1, 2, 4]}}},
-])
+@pytest.mark.parametrize(
+    "info",
+    [
+        {},
+        {"speculative_num_draft_tokens": 16},
+        {
+            "speculative_num_draft_tokens": 16,
+            "cuda_graph_config": {"decode": {"backend": "disabled", "bs": [1, 2, 4]}},
+        },
+        {
+            "speculative_num_draft_tokens": 16,
+            "disable_decode_cuda_graph": True,
+            "cuda_graph_config": {"decode": {"backend": "full", "bs": [1, 2, 4]}},
+        },
+    ],
+)
 def test_tuner_without_a_captured_grid_keeps_full_block(info):
     module = tuner()
     assert module.native_token_grid(info) == []
-    assert module.candidate_budgets([3, 7, 17], 12, module.native_token_grid(info)) == {3: 48, 7: 112, 17: 272}
+    assert module.candidate_budgets([3, 7, 17], 12, module.native_token_grid(info)) == {
+        3: 48,
+        7: 112,
+        17: 272,
+    }
 
 
 def test_accepts_mixed_greedy_and_sampled_workload(tmp_path):
@@ -202,7 +246,9 @@ def test_policy_routes_real_decode_batches_and_keeps_ineligible_full_width():
         assert controller.active == 16 and not controller.in_round
 
 
-@pytest.mark.parametrize("bs,average_width", [(1, 1), (3, 4), (8, 12), (9, 7), (17, 8), (65, 3)])
+@pytest.mark.parametrize(
+    "bs,average_width", [(1, 1), (3, 4), (8, 12), (9, 7), (17, 8), (65, 3)]
+)
 def test_sps_device_plan_captures_and_maps_exactly_the_budget(bs, average_width):
     import torch
 
@@ -256,7 +302,8 @@ def test_ragged_policy_uses_actual_batch_and_never_routes_mixed_sampling():
             batch_size=lambda: bs,
             sampling_info=SimpleNamespace(is_all_greedy=False, is_any_greedy=False),
             forward_mode=SimpleNamespace(is_decode=lambda: True),
-            has_grammar=False, return_logprob=False,
+            has_grammar=False,
+            return_logprob=False,
         )
         controller.begin(batch)
         assert controller.ragged_round == (bs in (3, 9, 17))
@@ -292,8 +339,12 @@ def test_planner_rejects_padding_a_budget_to_another_graph_tier():
 
     with pytest.raises(ValueError, match="must equal"):
         device_plan(
-            torch.ones(1, 15), torch.ones(15, 16), torch.arange(15),
-            8, SimpleNamespace(min_verify_len=1, survival_eps=0.0), graph_tokens=16,
+            torch.ones(1, 15),
+            torch.ones(15, 16),
+            torch.arange(15),
+            8,
+            SimpleNamespace(min_verify_len=1, survival_eps=0.0),
+            graph_tokens=16,
         )
 
 
@@ -322,7 +373,7 @@ def test_ragged_prepare_uses_exact_budget_without_padding(bs, budget, has_exact_
         positions=original_ids + 100,
         custom_mask=None,
         ragged_verify_layout=None,
-        kv_loc_cols=None,
+        iteration_cols=None,
         live_seq_lens_cpu=torch.zeros(bs, dtype=torch.int64),
     )
     batch = SimpleNamespace(
@@ -335,7 +386,7 @@ def test_ragged_prepare_uses_exact_budget_without_padding(bs, budget, has_exact_
     def prepare(vi, b, target_worker):
         b.input_ids = vi.draft_token
         assert vi.draft_token.numel() == vi.positions.numel() == budget
-        assert b.out_cache_loc.numel() == vi.kv_loc_cols.numel() == budget
+        assert b.out_cache_loc.numel() == vi.iteration_cols.numel() == budget
         assert controller.window_index.numel() == budget
         assert vi.ragged_verify_layout.graph_num_tokens == budget
         assert controller.runner.decode_cuda_graph_runner is controller.round_graph
@@ -377,10 +428,12 @@ def test_allocation_matches_global_survival_order_and_preserves_prefixes(bs):
     )
     for budget in (bs, bs * 7 + (bs > 1), bs * 16):
         lens = allocate_verify_lens(raw, table, torch.arange(15), budget)
-        selected = set(order[:budget - bs])
+        selected = set(order[: budget - bs])
         expected = [1 + sum((b, d) in selected for d in range(15)) for b in range(bs)]
         assert lens.tolist() == expected and int(lens.sum()) == budget
-        assert all((b, d) in selected for b, n in enumerate(expected) for d in range(n - 1))
+        assert all(
+            (b, d) in selected for b, n in enumerate(expected) for d in range(n - 1)
+        )
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -392,25 +445,38 @@ def test_fp32_extreme_survival_values_preserve_ancestor_order(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     bs, gamma = 4, 15
-    conditional = torch.tensor([
-        [1.0] * gamma,
-        [1.0, 1.0 - 2**-24, 1.0 - 2**-23] * 5,
-        [1e-30, 1.0, 1e-30] + [1.0] * 12,
-        [1.0, torch.finfo(torch.float32).tiny, 1.0, 1e-10] + [1.0] * 11,
-    ], dtype=torch.float32, device=device)
+    conditional = torch.tensor(
+        [
+            [1.0] * gamma,
+            [1.0, 1.0 - 2**-24, 1.0 - 2**-23] * 5,
+            [1e-30, 1.0, 1e-30] + [1.0] * 12,
+            [1.0, torch.finfo(torch.float32).tiny, 1.0, 1e-10] + [1.0] * 11,
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
     # Four distinct bins let real table lookup reproduce the extreme rows.
     table = conditional.T.contiguous()
-    raw = torch.tensor([0.125, 0.375, 0.625, 0.875], device=device)[:, None].expand(bs, gamma)
+    raw = torch.tensor([0.125, 0.375, 0.625, 0.875], device=device)[:, None].expand(
+        bs, gamma
+    )
     depth = torch.arange(gamma, device=device)
     survival = conditional.cumprod(-1).cummin(-1).values
-    assert torch.isfinite(survival).all() and (survival[:, 1:] <= survival[:, :-1]).all()
+    assert (
+        torch.isfinite(survival).all() and (survival[:, 1:] <= survival[:, :-1]).all()
+    )
     values = survival.cpu().tolist()
-    order = sorted(((b, d) for b in range(bs) for d in range(gamma)), key=lambda pair: (-values[pair[0]][pair[1]], pair[1], pair[0]))
+    order = sorted(
+        ((b, d) for b in range(bs) for d in range(gamma)),
+        key=lambda pair: (-values[pair[0]][pair[1]], pair[1], pair[0]),
+    )
     previous = [1] * bs
     for budget in range(bs, bs * (gamma + 1) + 1):
         lens = allocate_verify_lens(raw, table, depth, budget).cpu().tolist()
-        selected = set(order[:budget - bs])
-        expected = [1 + sum((b, d) in selected for d in range(gamma)) for b in range(bs)]
+        selected = set(order[: budget - bs])
+        expected = [
+            1 + sum((b, d) in selected for d in range(gamma)) for b in range(bs)
+        ]
         assert lens == expected and sum(lens) == budget
         assert all(1 <= n <= gamma + 1 and n >= old for n, old in zip(lens, previous))
         assert all((b, d) in selected for b, n in enumerate(lens) for d in range(n - 1))
@@ -422,21 +488,34 @@ def test_logit_lookup_bucketize_device_plan_captures_and_replays():
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    from sglang.srt.speculative.dspark_components.dspark_planner import DSparkScheduleConfig
+    from sglang.srt.speculative.dspark_components.dspark_planner import (
+        DSparkScheduleConfig,
+    )
+
     from sglang_dspine.verification.sps import allocate_verify_lens, device_plan
 
-    logits = torch.linspace(-13.815509557963773, 13.815509557963773, 1024, device="cuda", dtype=torch.float64)
+    logits = torch.linspace(
+        -13.815509557963773,
+        13.815509557963773,
+        1024,
+        device="cuda",
+        dtype=torch.float64,
+    )
     boundaries = ((logits[1:] + logits[:-1]) / 2).sigmoid()
     table = (0.216 * logits + 0.3).sigmoid().float().repeat(15, 1)
     raw = torch.ones((3, 15), device="cuda", dtype=torch.float32)
     depth = torch.arange(15, device="cuda")
-    cfg = DSparkScheduleConfig(gamma=15, min_verify_len=1, max_verify_len=16, survival_eps=0.0)
+    cfg = DSparkScheduleConfig(
+        gamma=15, min_verify_len=1, max_verify_len=16, survival_eps=0.0
+    )
     budget = 17
     device_plan(raw, table, depth, budget, cfg, boundaries=boundaries)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        layout, indices = device_plan(raw, table, depth, budget, cfg, boundaries=boundaries)
+        layout, indices = device_plan(
+            raw, table, depth, budget, cfg, boundaries=boundaries
+        )
     for tail in (0.0, 1.0, 1 - 1e-6):
         raw.uniform_()
         raw[0].fill_(tail)
@@ -445,4 +524,6 @@ def test_logit_lookup_bucketize_device_plan_captures_and_replays():
         torch.testing.assert_close(layout.verify_lens, expected)
         lens = expected.cpu().tolist()
         assert sum(lens) == budget
-        assert indices.cpu().tolist() == [b * 16 + d for b, n in enumerate(lens) for d in range(n)]
+        assert indices.cpu().tolist() == [
+            b * 16 + d for b, n in enumerate(lens) for d in range(n)
+        ]

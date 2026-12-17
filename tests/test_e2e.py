@@ -3,7 +3,7 @@ Requires GPUs, the installed plugin, and a target/draft model pair:
     DSPINE_TARGET_MODEL=<target> DSPINE_DRAFT_MODEL=<draft> pytest tests/test_e2e.py
 Skipped when either model environment variable is unset.
 Set DSPINE_TARGET_BACKEND and DSPINE_DRAFT_BACKEND to test a different backend
-pair (e.g. triton/fa4 on SM120 with stock SGLang 0.5.22).
+pair (e.g. triton/fa4 on SM120 with stock SGLang 1.0.0).
 """
 
 import os

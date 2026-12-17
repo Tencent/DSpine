@@ -96,7 +96,7 @@ def around_forward(original, runner, batch, *args, **kwargs):
     if bs < 1:
         return original(runner, batch, *args, **kwargs)
     req_pool = runner.req_to_token_pool
-    state = req_pool.get_speculative_mamba2_params_all_layers()
+    state = pool.get_speculative_mamba2_params_all_layers()
     if state.temporal.dtype != torch.float32 or state.replayssm_beta is not None:
         return original(runner, batch, *args, **kwargs)
     replay_guard.launch(
@@ -140,9 +140,21 @@ def register():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    native = importlib.import_module(
-        "sglang.kernels.ops.attention.fla.gdn_replayssm_spec_decode"
-    )
+    native = None
+    module_name = None
+    for candidate in (
+        "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode",
+        "sglang.kernels.ops.attention.fla.gdn_replayssm_spec_decode",
+    ):
+        try:
+            native = importlib.import_module(candidate)
+            module_name = candidate
+            break
+        except ModuleNotFoundError:
+            continue
+    if native is None or not hasattr(native, "_launch_gdn_spec"):
+        _registered = True
+        return
     _public = native.gdn_replayssm_spec_decode
     original = native._launch_gdn_spec
     scope = dict(
@@ -154,7 +166,7 @@ def register():
     )
     for target, hook in (
         (
-            "sglang.kernels.ops.attention.fla.gdn_replayssm_spec_decode.gdn_replayssm_spec_decode",
+            f"{module_name}.gdn_replayssm_spec_decode",
             around_kernel,
         ),
         ("sglang.srt.model_executor.model_runner.ModelRunner.forward", around_forward),

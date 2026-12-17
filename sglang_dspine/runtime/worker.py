@@ -1,4 +1,4 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine serving on SGLang 1.0.0."""
 
 import logging
 import os
@@ -12,11 +12,11 @@ from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.sampler import top_p_normalize_probs_torch
+from sglang.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.speculative.dflash_utils import (
-    _dflash_top_k_renorm_prob,
-    _dflash_top_p_renorm_prob,
     _get_or_create_chain_verify_buffers,
     is_dflash_sampling_verify_available,
 )
@@ -470,6 +470,48 @@ def build_dspine_target_probs(
     return filtered
 
 
+def _is_renorm_deterministic() -> bool:
+    try:
+        exec_bag = get_exec()
+        det_cfg = getattr(exec_bag, "deterministic", None)
+        if det_cfg is not None and bool(
+            getattr(det_cfg, "enable_deterministic_inference", False)
+        ):
+            return True
+        par_bag = get_parallel()
+        return int(getattr(par_bag, "tp_size", 1)) > 1
+    except (ValueError, AttributeError):
+        return False
+
+
+def _dspine_top_k_renorm_prob(
+    probs: torch.Tensor, top_ks: torch.Tensor
+) -> torch.Tensor:
+    if probs.is_cuda and top_k_renorm_prob is not None:
+        return top_k_renorm_prob(
+            probs, top_ks, deterministic=_is_renorm_deterministic()
+        )
+    vocab_size = probs.shape[-1]
+    top_ks_i64 = top_ks.reshape(-1).to(device=probs.device, dtype=torch.int64)
+    top_ks_i64 = top_ks_i64.clamp(min=1, max=vocab_size)
+    max_top_k = int(top_ks_i64.max().item())
+    topk_probs, topk_indices = torch.topk(probs, k=max_top_k, dim=-1)
+    ranks = torch.arange(max_top_k, device=probs.device)[None, :]
+    topk_probs.masked_fill_(ranks >= top_ks_i64[:, None], 0.0)
+    topk_probs.div_(topk_probs.sum(dim=-1, keepdim=True))
+    return torch.zeros_like(probs).scatter_(1, topk_indices, topk_probs)
+
+
+def _dspine_top_p_renorm_prob(
+    probs: torch.Tensor, top_ps: torch.Tensor
+) -> torch.Tensor:
+    if probs.is_cuda and top_p_renorm_prob is not None:
+        return top_p_renorm_prob(
+            probs, top_ps, deterministic=_is_renorm_deterministic()
+        )
+    return top_p_normalize_probs_torch(probs, top_ps)
+
+
 def filter_target_probs(probs, sampling_info, t, bs, sampling_backend, normalize=True):
     need_k = bool(sampling_info.need_top_k_sampling)
     need_p = bool(sampling_info.need_top_p_sampling)
@@ -486,17 +528,17 @@ def filter_target_probs(probs, sampling_info, t, bs, sampling_backend, normalize
         probs = torch.zeros_like(probs).scatter_(-1, token_ids.long(), weights)
     elif sampling_backend == "flashinfer":
         if need_min_p:
-            probs = _dflash_top_k_renorm_prob(probs, top_ks)
-            probs = _dflash_top_p_renorm_prob(probs, top_ps)
+            probs = _dspine_top_k_renorm_prob(probs, top_ks)
+            probs = _dspine_top_p_renorm_prob(probs, top_ps)
             probs = probs.masked_fill(
                 probs < probs.amax(dim=-1, keepdim=True) * min_ps.view(-1, 1), 0.0
             )
         else:
             keep = None
             if need_k:
-                keep = _dflash_top_k_renorm_prob(probs, top_ks) > 0
+                keep = _dspine_top_k_renorm_prob(probs, top_ks) > 0
             if need_p:
-                in_nucleus = _dflash_top_p_renorm_prob(probs, top_ps) > 0
+                in_nucleus = _dspine_top_p_renorm_prob(probs, top_ps) > 0
                 keep = in_nucleus if keep is None else keep.logical_and_(in_nucleus)
             probs = probs.masked_fill(~keep, 0.0)
     else:
@@ -582,7 +624,7 @@ def dspine_accept_sampling(
 
 
 class DSpineWorkerV2(DFlashWorkerV2):
-    """DFlashWorkerV2 with DSpine's sampler on SGLang 0.5.22's seams A-C (module docstring)."""
+    """DFlashWorkerV2 with DSpine's sampler on SGLang 1.0.0's seams A-C (module docstring)."""
 
     def __init__(self, server_args, gpu_id: int, nccl_port: int, target_worker):
         super().__init__(server_args, gpu_id, nccl_port, target_worker)
@@ -732,7 +774,10 @@ class DSpineWorkerV2(DFlashWorkerV2):
         Clearing the event makes SGLang's ``_apply_war_barrier()`` fall back to
         ``schedule_stream.wait_stream(forward_stream)``.
         """
-        if "_target_worker" not in self.__dict__ and "target_worker" not in self.__dict__:
+        if (
+            "_target_worker" not in self.__dict__
+            and "target_worker" not in self.__dict__
+        ):
             return
         for runner in (
             getattr(self, "last_shared_read_runner", None),
@@ -784,10 +829,14 @@ class DSpineWorkerV2(DFlashWorkerV2):
             else:
                 native_site = SpecTpSyncSite.DFLASH_ACCEPT_GREEDY
         tp = getattr(self, "_dspine_tp", None)
-        if tp is not None and tp.enabled and (
-            native_site is None
-            or not self._tp_sync.enabled(native_site)
-            or SIMULATE_ACC_LEN > 0
+        if (
+            tp is not None
+            and tp.enabled
+            and (
+                native_site is None
+                or not self._tp_sync.enabled(native_site)
+                or SIMULATE_ACC_LEN > 0
+            )
         ):
             # Native DFlash already synchronizes before committing. Caps/ragged
             # bypass it; env-disabled sites and post-sync simulation also need
@@ -800,7 +849,7 @@ class DSpineWorkerV2(DFlashWorkerV2):
     def _measure_sampling_peak(self, *, candidates, target_logits, sampling_info):
         """Rehearse DSPine's own rejection sampler before any live draft chain exists.
 
-        SGLang 0.5.22 calls this at startup to size graph-pool borrowing. A valid
+        SGLang 1.0.0 calls this at startup to size graph-pool borrowing. A valid
         synthetic one-hot proposal tests the real verifier without stale round state.
         """
         (bs, block) = candidates.shape
@@ -863,7 +912,7 @@ class DSpineWorkerV2(DFlashWorkerV2):
         return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
 
     def _check_seams(self, server_args) -> None:
-        """Fail at startup where SGLang 0.5.22 would otherwise serve DSpine silently wrong."""
+        """Fail at startup where SGLang 1.0.0 would otherwise serve DSpine silently wrong."""
         if not is_dflash_sampling_verify_available():
             raise RuntimeError(
                 "DSPINE requires SGLang's sampled verification kernels (sgl_kernel)"
@@ -882,7 +931,7 @@ class DSpineWorkerV2(DFlashWorkerV2):
         path = getattr(server_args, "speculative_draft_model_path", None)
         if path and os.path.isfile(os.path.join(path, "mask_embedding.pt")):
             raise ValueError(
-                "DSPINE drafts carry no mask_embedding.pt (SGLang 0.5.22 would not merge it)"
+                "DSPINE drafts carry no mask_embedding.pt (SGLang 1.0.0 would not merge it)"
             )
 
     def init_attention_backends(self):
@@ -937,7 +986,9 @@ class DSpineWorkerV2(DFlashWorkerV2):
         sampler.propose(hidden_states, self._draft_block_ids_buf[:bs].reshape(-1))
         if sampler.round_samples:
             sampler.sample(bs)
-        self._dspine_tp.sync_proposal(sampler, bs)
+        tp = self.__dict__.get("_dspine_tp")
+        if tp is not None:
+            tp.sync_proposal(sampler, bs)
         if self.dspine_round_counts["eager"] == 0 and self._target_tp_rank == 0:
             logger.info("DSPINE: first eager draft round (bs=%d)", bs)
         self.dspine_round_counts["eager"] += 1
@@ -962,7 +1013,9 @@ class DSpineWorkerV2(DFlashWorkerV2):
         if not _is_all_greedy(sampling_info):
             sampler.sample(bs)
             self._selector_sample = (sampler.candidate_out[:bs], sampler.q_out[:bs])
-        self._dspine_tp.sync_proposal(sampler, bs)
+        tp = self.__dict__.get("_dspine_tp")
+        if tp is not None:
+            tp.sync_proposal(sampler, bs)
         return sampler.out[: bs * gamma].view(bs, gamma)
 
     def _selector_sampling_accept(
@@ -974,7 +1027,8 @@ class DSpineWorkerV2(DFlashWorkerV2):
         q_rows: torch.Tensor,
         sampling_info,
         draft_input,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        cutoff_verify_lens: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # q must be the distribution this round's drafts were drawn from; a round whose sampled
         # chain never ran (e.g. a draft graph replayed by another runner class) would verify
         # greedy drafts against a stale q.
@@ -982,13 +1036,18 @@ class DSpineWorkerV2(DFlashWorkerV2):
             raise RuntimeError(
                 "DSPINE sampled verify reached without this round's sampled draft chain"
             )
-        return self._dspine_verify(
+        if cutoff_verify_lens is not None:
+            raise RuntimeError(
+                "DSPINE sampled selector verify handles prefix caps through VerifyCaps.accept"
+            )
+        accept_len, bonus = self._dspine_verify(
             candidates=candidates,
             next_token_logits=next_token_logits,
             candidate_ids=candidate_ids,
             q_rows=q_rows,
             sampling_info=sampling_info,
         )
+        return accept_len, bonus, torch.zeros_like(accept_len)
 
     def _validate_phase1_sampling_support(self, batch) -> None:
         """Stage sampler state before each draft forward."""

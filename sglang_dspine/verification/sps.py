@@ -40,7 +40,8 @@ def allocate_verify_lens(raw, probabilities, depth, budget, boundaries=None):
         raise ValueError("SPS budget must include every root and fit the draft block")
     n_bins = probabilities.shape[-1]
     bins = (
-        torch.bucketize(raw.contiguous(), boundaries) if boundaries is not None
+        torch.bucketize(raw.contiguous(), boundaries)
+        if boundaries is not None
         else (raw * n_bins).to(torch.int64).clamp_(0, n_bins - 1)
     )
     conditional = probabilities[depth, bins]
@@ -189,6 +190,7 @@ class RaggedSpsCaps(RaggedVerifyCaps):
                 (family, self.batch_size, self.tokens, self.graph_tokens)
             )
             if plan is None:
+                tp = getattr(self, "tp", None)
                 self.layout, self.window_index = device_plan(
                     self.worker._dspine_sampler.confidence_out[: self.batch_size],
                     self.probabilities[family],
@@ -197,7 +199,7 @@ class RaggedSpsCaps(RaggedVerifyCaps):
                     self.cfg,
                     self.graph_tokens,
                     self.boundaries[family],
-                    tp=getattr(self, "tp", None),
+                    **({"tp": tp} if tp is not None else {}),
                 )
             else:
                 graph, self.layout, self.window_index = plan

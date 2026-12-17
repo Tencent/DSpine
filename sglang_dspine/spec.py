@@ -1,12 +1,19 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine speculative decoding registration and server-args validation for SGLang."""
 
 from typing import Type
 
 from sglang.srt.arg_groups.overrides import resolved_view
 from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 
+from sglang_dspine.qwen4.config import (
+    is_qwen4_dspine2_draft_config,
+    server_args_uses_qwen4_dspine2,
+)
+
 ALGORITHM = "DSPINE"
+ALGORITHM_V2 = "DSPINE2"
 FP4_KV_CACHE_DTYPES = ("nvfp4", "fp4_mx_block16")
+QWEN4_SUPPORTED_TP_SIZES = (1, 2, 4, 8, 16)
 
 
 class DSpineSpecAlgo(CustomSpecAlgo):
@@ -44,20 +51,94 @@ class DSpineSpecAlgo(CustomSpecAlgo):
         )
 
 
+class DSpine2SpecAlgo(DSpineSpecAlgo):
+    def is_dflash(self) -> bool:
+        return True
+
+    def has_draft_kv(self) -> bool:
+        return False
+
+    def supports_ragged_verify(self) -> bool:
+        return False
+
+    def supports_prefill_shared_read_done(self) -> bool:
+        return True
+
+
 def worker_factory(server_args) -> Type:
+    if server_args_uses_qwen4_dspine2(server_args):
+        from sglang_dspine.qwen4.worker import Qwen4DSpine2Worker
+
+        return Qwen4DSpine2Worker
     from sglang_dspine.runtime.worker import DSpineWorkerV2
 
     return DSpineWorkerV2
 
 
 def is_dspine(algorithm) -> bool:
-    """True for the DSPINE algorithm, given its server-args name or the algorithm object."""
+    """True for the DSPINE / DSPINE2 algorithm name or algorithm instance."""
     if isinstance(algorithm, str):
-        return algorithm.upper() == ALGORITHM
+        return algorithm.upper() in (ALGORITHM, ALGORITHM_V2)
     return isinstance(algorithm, DSpineSpecAlgo)
 
 
+def handle_qwen4_dspine2_server_args(server_args) -> None:
+    from sglang.srt.arg_groups.speculative_hook import _handle_dflash
+
+    cfg = resolved_view(server_args)
+    if not str(cfg.device).startswith("cuda"):
+        raise ValueError(
+            f"Qwen4-DSpine2 speculative decoding requires CUDA, got device={cfg.device!r}."
+        )
+    tp_size = int(getattr(cfg, "tp_size", 1) or 1)
+    if tp_size not in QWEN4_SUPPORTED_TP_SIZES:
+        raise ValueError(
+            f"Qwen4-DSpine2 supports tp_size in {QWEN4_SUPPORTED_TP_SIZES}, got tp_size={tp_size}."
+        )
+    if int(getattr(cfg, "pp_size", 1) or 1) != 1:
+        raise ValueError("Qwen4-DSpine2 requires pp_size == 1.")
+    if getattr(cfg, "disaggregation_mode", "null") != "null":
+        raise ValueError(
+            "Qwen4-DSpine2 does not support prefill/decode disaggregation."
+        )
+
+    _handle_dflash(server_args)
+    try:
+        from sglang.srt.arg_groups.overrides import declare_resolution
+
+        resolutions = {"speculative_dflash_draft_kv_ring": True}
+        try:
+            from sglang.srt.model_executor.cuda_graph_config import (
+                Backend,
+                Phase,
+                with_phase,
+            )
+
+            graph_cfg = getattr(resolved_view(server_args), "cuda_graph_config", None)
+            if (
+                graph_cfg is not None
+                and getattr(graph_cfg.prefill, "backend", Backend.DISABLED)
+                != Backend.DISABLED
+            ):
+                resolutions["cuda_graph_config"] = with_phase(
+                    graph_cfg, Phase.PREFILL, backend=Backend.DISABLED
+                )
+        except ImportError:
+            pass
+        declare_resolution(
+            server_args,
+            "handle_qwen4_dspine2_server_args",
+            **resolutions,
+        )
+    except Exception:
+        pass
+
+
 def handle_dspine_server_args(server_args) -> None:
+    if server_args_uses_qwen4_dspine2(server_args):
+        handle_qwen4_dspine2_server_args(server_args)
+        return
+
     from sglang.srt.arg_groups.speculative_hook import _handle_dflash
 
     cfg = resolved_view(server_args)
@@ -112,6 +193,15 @@ def map_dspine_draft_architecture(model_config) -> None:
     hf_config = model_config.hf_config
     architectures = getattr(hf_config, "architectures", None)
     if not model_config.is_draft_model or not architectures:
+        return
+    if is_qwen4_dspine2_draft_config(hf_config):
+        if not is_dspine(model_config.speculative_algorithm or ""):
+            raise ValueError(
+                "This draft checkpoint is a Qwen4-DSpine2 model; serve it with --speculative-algorithm DSPINE."
+            )
+        architectures[0] = "Qwen4DSpine2DraftModel"
+        if getattr(hf_config, "is_causal", None) is None:
+            hf_config.is_causal = True
         return
     if architectures[0] not in ("DFlashDraftModel", "DSpineDraftModel"):
         return

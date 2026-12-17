@@ -21,6 +21,7 @@ modeled during parallel drafting.
 
 ## News
 
+- **[2026-12]** Migrated to SGLang 1.0.0 and added Qwen4-35B-A3B DSpine2 inference.
 - **[2026-11]** DSpine is now supported in [vLLM](https://github.com/vllm-project/vllm/pull/67094).
 - **[2026-11]** Added support for Qwen3.8-27B inference.
 - **[2026-11]** 🍎 Added support for Apple Silicon inference via mlx-lm and SGLang-MLX.
@@ -35,6 +36,7 @@ modeled during parallel drafting.
 | --- | --- |
 | `Qwen3-8B` | [tencent/Qwen3-8B-DSpine-b16](https://huggingface.co/tencent/Qwen3-8B-DSpine-b16) |
 | `Qwen3.8-27B` | [tencent/Qwen3.8-27B-DSpine-b16](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16) |
+| `Qwen4-35B-A3B` | [tencent/Qwen4-35B-A3B-DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) |
 
 ## Results
 
@@ -67,7 +69,7 @@ We evaluate Qwen3.8-27B on [WorkBuddy Bench](https://github.com/Tencent/workbudd
 
 ### SGLang
 
-The SGLang plugin uses SGLang 0.5.22 and requires Python 3.11+ and CUDA.
+The SGLang plugin uses SGLang 1.0.0 and requires Python 3.11+ and CUDA.
 
 ```bash
 git clone https://github.com/tencent/dspine.git
@@ -134,6 +136,23 @@ sglang serve \
 Use `--tp-size N` for tensor parallelism and
 `--speculative-draft-attention-backend triton` for Triton draft attention.
 
+#### Qwen4-35B-A3B
+
+```bash
+sglang serve \
+  --model-path /path/to/Qwen4-35B-A3B-FP8 \
+  --speculative-algorithm DSPINE \
+  --speculative-draft-model-path tencent/Qwen4-35B-A3B-DSpine2 \
+  --speculative-num-draft-tokens 8 \
+  --tp-size 1 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mem-fraction-static 0.85 \
+  --context-length 131072 \
+  --max-running-requests 32 \
+  --cuda-graph-max-bs-decode 32 \
+  --trust-remote-code
+```
+
 ### vLLM
 
 Install [vLLM from main](https://github.com/vllm-project/vllm/blob/main/docs/getting_started/installation/gpu.cuda.inc.md#python-only-build), then serve Qwen3.8-27B with the DSpine draft:
@@ -168,6 +187,7 @@ and [DSpine online training example](https://github.com/sgl-project/SpecForge/pu
 - [x] Training code for DSpine
 - [x] Qwen3.8-27B inference
 - [x] [Qwen3.8-27B draft weight release](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)
+- [x] Qwen4-35B-A3B DSpine2 inference on SGLang 1.0.0
 
 ## Acknowledgements
 

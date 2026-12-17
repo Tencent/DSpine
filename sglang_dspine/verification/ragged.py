@@ -1,11 +1,10 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine serving on SGLang 1.0.0."""
 
 import copy
 import logging
 import os
 from contextlib import contextmanager
 
-import torch
 import triton
 import triton.language as tl
 
@@ -21,7 +20,8 @@ def graph_tokens_for_budget(graph, budget, bs):
         return None
     return next(
         (
-            tier for tier in graph.capture_num_tokens
+            tier
+            for tier in graph.capture_num_tokens
             if tier == budget and graph._ragged_capture_slots(tier) >= bs
         ),
         None,
@@ -83,6 +83,7 @@ class RaggedVerifyCaps(VerifyCaps):
         from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
             DecodeCudaGraphRunner,
         )
+
         if not 2 <= self.full <= 16:
             raise ValueError(
                 f"Ragged verification requires draft block size 2..16, got {self.full}"
@@ -130,7 +131,9 @@ class RaggedVerifyCaps(VerifyCaps):
                 if self.states[self.full][1] is not None
                 else None
             )
-        logger.info("DSPine ragged capture ready: graph=%s", self.ragged_graph is not None)
+        logger.info(
+            "DSPine ragged capture ready: graph=%s", self.ragged_graph is not None
+        )
 
     def begin(self, batch):
         super().begin(batch)
@@ -151,7 +154,8 @@ class RaggedVerifyCaps(VerifyCaps):
         from sglang_dspine.sampling.compact import can_keep_compact
 
         self.compact_round = bool(
-            self.ragged_round and self.sampled_round
+            self.ragged_round
+            and self.sampled_round
             and can_keep_compact(batch.sampling_info)
         )
         self.compact_logits = None
@@ -179,7 +183,7 @@ class RaggedVerifyCaps(VerifyCaps):
             "draft_token",
             "positions",
             "ragged_verify_layout",
-            "kv_loc_cols",
+            "iteration_cols",
             "live_seq_lens_cpu",
         )
         live = verify_input.live_seq_lens_cpu
@@ -199,7 +203,7 @@ class RaggedVerifyCaps(VerifyCaps):
             0, self.window_index
         )
         verify_input.ragged_verify_layout = self.layout
-        verify_input.kv_loc_cols = self.window_index
+        verify_input.iteration_cols = self.window_index
         batch.out_cache_loc = batch.out_cache_loc.index_select(0, self.window_index)
         (saved_cpu, saved_sum) = (batch.seq_lens_cpu, batch.seq_lens_sum)
         if getattr(self, "device_only_active", False):
@@ -291,6 +295,9 @@ class RaggedVerifyCaps(VerifyCaps):
         draft_input,
         prefix_lens,
         bs,
+        target_predict=None,
+        cutoff_verify_lens=None,
+        verify_shard=None,
     ):
         if not self.ragged_round:
             return super().accept(
@@ -300,6 +307,9 @@ class RaggedVerifyCaps(VerifyCaps):
                 draft_input=draft_input,
                 prefix_lens=prefix_lens,
                 bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=cutoff_verify_lens,
+                verify_shard=verify_shard,
             )
         if bs != self.batch_size or self.executed_tokens != self.tokens:
             raise RuntimeError(
@@ -308,7 +318,7 @@ class RaggedVerifyCaps(VerifyCaps):
         if self.sampled_round:
             from sglang_dspine.sampling.rejection import accept_sampled_prefix
 
-            return accept_sampled_prefix(
+            sampled_out = accept_sampled_prefix(
                 self,
                 candidates=candidates,
                 next_token_logits=next_token_logits,
@@ -319,7 +329,12 @@ class RaggedVerifyCaps(VerifyCaps):
                 row_offsets=self.row_offsets if self.compact_round else None,
                 row_to_request=self.row_to_request if self.compact_round else None,
             )
-        top1 = next_token_logits.argmax(-1).view(bs, self.full)
+            return (*sampled_out, None)
+        top1 = (
+            target_predict
+            if target_predict is not None
+            else next_token_logits.argmax(-1)
+        ).view(bs, self.full)
         (accept, commit, bonus, output, new_seq) = (
             self.worker._next_accept_bonus_buffers(bs)
         )
@@ -336,4 +351,4 @@ class RaggedVerifyCaps(VerifyCaps):
             T=self.full,
             WIDTH=triton.next_power_of_2(self.full),
         )
-        return (accept, commit, bonus, output, new_seq)
+        return (accept, commit, bonus, output, new_seq, None)

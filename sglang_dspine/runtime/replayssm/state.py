@@ -15,9 +15,7 @@ def commit_gdn_replay(
     if getattr(pool, "replayssm_is_kda", False) or getattr(
         pool, "replayssm_spec_fold", False
     ):
-        raise RuntimeError(
-            "DSPine 0.5.22 replay requires the GDN compact circular pool"
-        )
+        raise RuntimeError("DSPine replay requires the GDN compact circular pool")
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 
     if type(req_pool) is not HybridReqToTokenPool:
@@ -27,7 +25,7 @@ def commit_gdn_replay(
     import torch
     from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 
-    state = req_pool.get_speculative_mamba2_params_all_layers()
+    state = pool.get_speculative_mamba2_params_all_layers()
     if state.temporal.dtype != torch.float32 or state.intermediate_ssm is not None:
         raise RuntimeError(
             "DSPine replay requires fp32 checkpoints without snapshot SSM state"

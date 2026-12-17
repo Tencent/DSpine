@@ -30,8 +30,23 @@ def adjust_logits(logits, info, row_to_request):
         )
 
     def scale(value):
+        from sglang.srt.sampling.penaltylib.repetition_penalty import (
+            apply_scaling_penalties,
+        )
+
         penalties = mapped(value)
-        logits.copy_(torch.where(logits < 0, logits * penalties, logits / penalties))
+        if logits.ndim == 2:
+            apply_scaling_penalties(logits, penalties)
+        else:
+            flat_penalties = penalties.expand_as(logits).reshape(-1, logits.shape[-1])
+            if logits.is_contiguous():
+                apply_scaling_penalties(
+                    logits.view(-1, logits.shape[-1]), flat_penalties
+                )
+            else:
+                flat_logits = logits.reshape(-1, logits.shape[-1]).clone()
+                apply_scaling_penalties(flat_logits, flat_penalties)
+                logits.copy_(flat_logits.view_as(logits))
 
     # The pinned SamplingBatchInfo calls these additive penalties. Older
     # DFlash callers use the linear name for the same precomputed buffer.
@@ -79,8 +94,9 @@ def adjust_logits(logits, info, row_to_request):
         logits.add_(mapped(bias))
 
 
-def around_verify_logits_adjustments(original, *, next_token_logits, sampling_info,
-                                     draft_token_num):
+def around_verify_logits_adjustments(
+    original, *, next_token_logits, sampling_info, draft_token_num
+):
     from sglang_dspine.verification.caps import active_controller
 
     controller = active_controller()
@@ -97,7 +113,9 @@ def around_verify_logits_adjustments(original, *, next_token_logits, sampling_in
     if controller is not None and getattr(controller, "compact_round", False):
         if next_token_logits is not controller.compact_logits:
             raise RuntimeError("Packed verification logits do not belong to this round")
-        return adjust_logits(next_token_logits, sampling_info, controller.row_to_request)
+        return adjust_logits(
+            next_token_logits, sampling_info, controller.row_to_request
+        )
     if sampling_info is None:
         return
     if next_token_logits.ndim != 2 or draft_token_num <= 0:
