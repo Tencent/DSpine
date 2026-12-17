@@ -328,12 +328,13 @@ def _vocab_tile_top16_kernel(
 
 
 @triton.jit
-def _vocab_tile_top4_and_lse_kernel(
+def _vocab_tile_topk_and_lse_kernel(
     logits_ptr,  # [N_rows, V] bf16/fp32
     temps_ptr,  # [bs] fp32
     out_vals_ptr,  # [N_rows, N_TILES * TOP_T] fp32 (raw unscaled top logits)
     out_ids_ptr,  # [N_rows, N_TILES * TOP_T] int32
     tile_lse_ptr,  # [N_rows, N_TILES] fp32 (tile log-sum-exp of logits / temp)
+    tile_rem_max_ptr,  # [N_rows, N_TILES] fp32 (exact max raw logit among remaining items in tile)
     V: int,
     stride_lm: int,
     B_VER: tl.constexpr,
@@ -341,7 +342,7 @@ def _vocab_tile_top4_and_lse_kernel(
     BLOCK_V: tl.constexpr,
     TOP_T: tl.constexpr,
 ):
-    """Single-pass HBM scan extracting top-4 candidates per tile AND exact full-vocab tile LSE."""
+    """Single-pass HBM scan extracting top-TOP_T candidates per tile, exact dropped-logit bound, and exact full-vocab tile LSE."""
     pid_m = tl.program_id(0)
     pid_t = tl.program_id(1)
     offs = tl.arange(0, BLOCK_V)
@@ -350,30 +351,40 @@ def _vocab_tile_top4_and_lse_kernel(
     g_idx = (sub_grp * N_TILES + pid_t) * 4 + lane_4
     mk = g_idx < V
 
+    neg_inf = -float("inf")
     raw_vals = tl.load(
-        logits_ptr + pid_m * stride_lm + g_idx, mask=mk, other=-1.0e30
+        logits_ptr + pid_m * stride_lm + g_idx, mask=mk, other=neg_inf
     ).to(tl.float32)
 
     req_b = pid_m // B_VER
     temp = tl.maximum(tl.load(temps_ptr + req_b), 1.0e-5)
-    scaled = tl.where(mk, raw_vals / temp, -1.0e30)
+    scaled = tl.where(mk, raw_vals / temp, neg_inf)
     t_max = tl.max(scaled, axis=0)
-    t_sum = tl.sum(
-        tl.where(mk & (scaled > -1.0e20), tl.exp(scaled - t_max), 0.0), axis=0
-    )
-    t_lse = tl.where(t_sum > 0.0, t_max + tl.log(t_sum), -1.0e30)
+    safe_max = tl.where(t_max > neg_inf, t_max, 0.0)
+    t_sum = tl.sum(tl.where(mk, tl.exp(scaled - safe_max), 0.0), axis=0)
+    t_lse = tl.where(t_sum > 0.0, safe_max + tl.log(t_sum), neg_inf)
     tl.store(tile_lse_ptr + pid_m * N_TILES + pid_t, t_lse)
 
-    vals = raw_vals
+    # Keep valid -inf tokens ordered above out-of-bounds/already-selected lanes so best_id < V always holds.
+    avail = mk
+    search_vals = tl.where(avail, tl.maximum(raw_vals, -3.4028235e38), neg_inf)
     out_base_v = out_vals_ptr + (pid_m * N_TILES + pid_t) * TOP_T
     out_base_i = out_ids_ptr + (pid_m * N_TILES + pid_t) * TOP_T
     for t in tl.static_range(TOP_T):
-        best_loc = tl.argmax(vals, axis=0)
-        best_val = tl.max(vals, axis=0)
-        best_id = ((best_loc >> 2) * N_TILES + pid_t) * 4 + (best_loc & 3)
+        best_loc = tl.argmax(search_vals, axis=0)
+        has_avail = tl.max(avail.to(tl.int32), axis=0) > 0
+        best_val = tl.max(tl.where(avail, raw_vals, neg_inf), axis=0)
+        raw_id = ((best_loc >> 2) * N_TILES + pid_t) * 4 + (best_loc & 3)
+        best_id = tl.where(has_avail, raw_id, tl.minimum(pid_t, V - 1))
         tl.store(out_base_v + t, best_val)
         tl.store(out_base_i + t, best_id)
-        vals = tl.where(offs == best_loc, -1.0e30, vals)
+        avail = avail & (offs != best_loc)
+        search_vals = tl.where(avail, search_vals, neg_inf)
+    rem_max = tl.max(tl.where(avail, raw_vals, neg_inf), axis=0)
+    tl.store(tile_rem_max_ptr + pid_m * N_TILES + pid_t, rem_max)
+
+
+_vocab_tile_top4_and_lse_kernel = _vocab_tile_topk_and_lse_kernel
 
 
 def triton_fast_vocab_topk(
@@ -1295,7 +1306,8 @@ def _filter_full_vocab_row_step(
     p = torch.softmax(scaled - scaled.amax(dim=-1, keepdim=True), dim=-1)
 
     if need_sort:
-        sp, sidx = p.sort(dim=-1, descending=True)
+        _, sidx = lg_step.sort(dim=-1, descending=True, stable=True)
+        sp = p.gather(-1, sidx)
         ranks = torch.arange(V, device=dev, dtype=torch.int32).view(1, V)
         tk_eff = torch.where(top_ks > 0, top_ks, V).view(bs, 1)
         cum_p = sp.cumsum(dim=-1)
@@ -1338,18 +1350,20 @@ def lossless_sparse_rejection_sample(
     min_ps: Optional[torch.Tensor] = None,  # [bs] fp32
     rng: Optional[torch.Generator] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Zero-JIT, zero-CPU-sync, 100% lossless blockwise speculative rejection + residual sampler.
+    """Zero-JIT, zero-CPU-sync-on-fallback, 100% lossless blockwise speculative rejection + residual sampler.
 
     Covers:
-      - Fast Path A (`0 < max_req_top_k <= 512`, or `top_k=-1` whose `top_p`/`min_p` nucleus fits in top-512):
-        Single HBM pass `_vocab_tile_top4_and_lse_kernel` computes exact full-248K LSE + top-`K_t <= 512`
-        probabilities matching SGLang's `Sampler` (`top_k` + full-vocab `top_p` + `min_p` + mixed `is_greedy`).
-      - Fast Path B (untruncated full-248K pure temperature sampling: `top_k <= 0, top_p == 1, min_p == 0`):
+      - Fast Path A (certified `top-K_t` shortlist where every row's active support lies strictly above
+        the exact maximum excluded logit `M_outside = max(max_t tile_rem_max[t], s1_top_{K_t+1})`):
+        Single HBM pass `_vocab_tile_topk_and_lse_kernel` computes exact full-vocab LSE, per-tile top-8
+        candidates, and exact per-tile remainder bounds; ties break deterministically by ascending token ID.
+      - Fast Path B (untruncated full-vocab pure temperature sampling: `top_k <= 0, top_p == 1, min_p == 0`):
         Uses the exact `lse_full` from the single-pass scan to accept in O(1) memory, and materializes only
-        the 1 bonus row per request `[bs, V]` with vectorized `scatter_add_` (0 Python `.item()` syncs!).
-      - Exact Fallback C (rare high-entropy `top_p`/`top_k > 512` rows whose mass exceeds 512 tokens):
-        Processes `[bs, V]` one proposal step at a time (8x lower peak VRAM than 3D `[bs, 8, V]` sort)
-        with vectorized residual `scatter_add_` and 0 `.item()` syncs.
+        the 1 bonus row per request `[bs, V]` with vectorized `scatter_add_`.
+      - Exact Fallback C (rows with >8 active peaks in a single tile, boundary ties at `M_outside`, or
+        high-entropy `top_p`/`top_k > 512` rows whose active support exceeds `K_t`):
+        Processes `[bs, V]` one proposal step at a time with stable descending logit sort and vectorized
+        residual `scatter_add_`.
     """
     bs, B_ver = candidates.shape
     gamma = B_ver - 1
@@ -1360,76 +1374,111 @@ def lossless_sparse_rejection_sample(
 
     N_ver = bs * B_ver
     BLOCK_V = 1024
-    TOP_T = 4
-    N_TILES = (V + BLOCK_V - 1) // BLOCK_V  # 243 -> 972 candidates
+    TOP_T = 8
+    N_TILES = (V + BLOCK_V - 1) // BLOCK_V  # 243 -> 1944 candidates for V=248320
 
     bounded_512 = 0 < max_req_top_k <= 512
-    K_t = (
+    desired_k_t = (
         min(512, max(64, triton.next_power_of_2(max_req_top_k))) if bounded_512 else 512
     )
+    max_shortlist = N_TILES * TOP_T
+    K_t = min(desired_k_t, V, max_shortlist - 1) if V > TOP_T else 0
 
-    if stage1_vals_buf.numel() < N_ver * N_TILES * TOP_T:
-        s1_v = torch.empty((N_ver, N_TILES * TOP_T), device=dev, dtype=torch.float32)
-        s1_i = torch.empty((N_ver, N_TILES * TOP_T), device=dev, dtype=torch.int32)
+    if stage1_vals_buf.numel() < N_ver * max_shortlist:
+        s1_v = torch.empty((N_ver, max_shortlist), device=dev, dtype=torch.float32)
+        s1_i = torch.empty((N_ver, max_shortlist), device=dev, dtype=torch.int32)
     else:
-        s1_v = stage1_vals_buf.view(-1)[: N_ver * N_TILES * TOP_T].view(
-            N_ver, N_TILES * TOP_T
+        s1_v = stage1_vals_buf.view(-1)[: N_ver * max_shortlist].view(
+            N_ver, max_shortlist
         )
-        s1_i = stage1_ids_buf.view(-1)[: N_ver * N_TILES * TOP_T].view(
-            N_ver, N_TILES * TOP_T
+        s1_i = stage1_ids_buf.view(-1)[: N_ver * max_shortlist].view(
+            N_ver, max_shortlist
         )
     tile_lse = torch.empty((N_ver, N_TILES), device=dev, dtype=torch.float32)
+    tile_rem_max = torch.empty((N_ver, N_TILES), device=dev, dtype=torch.float32)
 
     lg_in = (
         target_logits
         if target_logits.dtype in (torch.bfloat16, torch.float32)
         else target_logits.to(torch.bfloat16)
     )
-    _vocab_tile_top4_and_lse_kernel[(N_ver, N_TILES)](
+    _vocab_tile_topk_and_lse_kernel[(N_ver, N_TILES)](
         lg_in,
         temps,
         s1_v,
         s1_i,
         tile_lse,
+        tile_rem_max,
         V,
         lg_in.stride(0),
         B_VER=B_ver,
         N_TILES=N_TILES,
         BLOCK_V=BLOCK_V,
         TOP_T=TOP_T,
-        num_warps=2,
+        num_warps=4,
     )
 
     lse_max = tile_lse.amax(dim=-1, keepdim=True)
+    safe_lse_max = torch.where(
+        torch.isfinite(lse_max), lse_max, torch.zeros_like(lse_max)
+    )
     lse_full = (
-        lse_max
+        safe_lse_max
         + torch.log(
-            torch.exp(tile_lse - lse_max).sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
+            torch.exp(tile_lse - safe_lse_max)
+            .sum(dim=-1, keepdim=True)
+            .clamp_min(1.0e-30)
         )
     ).view(bs, B_ver, 1)
 
-    top_v, rel_i = s1_v.topk(K_t, dim=-1, largest=True, sorted=True)
-    tgt_ids = s1_i.gather(1, rel_i).to(torch.int64).view(bs, B_ver, K_t)
-    tgt_vals = top_v.view(bs, B_ver, K_t)
+    if K_t >= 1:
+        top_v_plus1, rel_i_plus1 = s1_v.topk(K_t + 1, dim=-1, largest=True, sorted=True)
+        s1_k_plus_1 = top_v_plus1[:, K_t].view(bs, B_ver)
+        rem_global_max = tile_rem_max.amax(dim=-1).view(bs, B_ver)
+        # Exact maximum logit of every vocabulary token excluded from the top-K_t shortlist.
+        m_outside = torch.maximum(rem_global_max, s1_k_plus_1)
 
-    scaled = tgt_vals / temps.view(bs, 1, 1).clamp_min(1.0e-5)
-    p_raw = torch.exp(
-        scaled - lse_full
-    )  # Exact full-248K probabilities of top-K_t tokens!
+        tgt_vals = top_v_plus1[:, :K_t].view(bs, B_ver, K_t)
+        tgt_ids = (
+            s1_i.gather(1, rel_i_plus1[:, :K_t]).to(torch.int64).view(bs, B_ver, K_t)
+        )
 
-    # Check whether every row's truncated support is 100% contained within top-K_t
-    if bounded_512:
-        all_covered = True
+        # Break any logit ties deterministically by ascending token ID, matching full-vocab stable sort.
+        id_order = tgt_ids.argsort(dim=-1)
+        tgt_ids = tgt_ids.gather(-1, id_order)
+        tgt_vals = tgt_vals.gather(-1, id_order)
+        val_order = tgt_vals.argsort(dim=-1, descending=True, stable=True)
+        tgt_vals = tgt_vals.gather(-1, val_order)
+        tgt_ids = tgt_ids.gather(-1, val_order)
+
+        temps_3d = temps.view(bs, 1, 1).clamp_min(1.0e-5)
+        scaled = tgt_vals / temps_3d
+        p_raw = torch.exp(
+            scaled - lse_full
+        )  # Exact full-vocab probabilities of certified top-K_t tokens
+
+        strict_gt = tgt_vals > m_outside.unsqueeze(-1)
+        n_gt = strict_gt.to(torch.int32).sum(dim=-1)
+        p_gt = (p_raw * strict_gt.to(torch.float32)).sum(dim=-1)
+        p_out = torch.exp(
+            m_outside / temps.view(bs, 1).clamp_min(1.0e-5) - lse_full.squeeze(-1)
+        )
+
+        gr_cov = is_greedy.view(bs, 1) & (n_gt >= 1)
+        tk_2d = top_ks.view(bs, 1)
+        tp_2d = top_ps.view(bs, 1)
+        mp_2d = min_ps.view(bs, 1)
+        tk_cov = (tk_2d > 0) & (tk_2d <= n_gt)
+        tp_cov = (n_gt >= 1) & (tp_2d < 0.999999) & (p_gt > (tp_2d + 1.0e-5))
+        mp_cov = (
+            (n_gt >= 1)
+            & (mp_2d > 0.0)
+            & (p_out < (p_raw[..., 0] * mp_2d * (1.0 - 1.0e-5)))
+        )
+        zero_tail_cov = (n_gt >= 1) & (p_out == 0.0)
+        all_covered = bool((gr_cov | tk_cov | tp_cov | mp_cov | zero_tail_cov).all())
     else:
-        gr_b = is_greedy.view(bs, 1)
-        tk_cov = ((top_ks > 0) & (top_ks <= K_t)).view(bs, 1)
-        tp_cov = (top_ps.view(bs, 1) < 0.999999) & (
-            p_raw.sum(dim=-1) >= top_ps.view(bs, 1)
-        )
-        mp_cov = (min_ps.view(bs, 1) > 0.0) & (
-            p_raw[..., -1] < (p_raw[..., 0] * min_ps.view(bs, 1))
-        )
-        all_covered = bool((gr_b | tk_cov | tp_cov | mp_cov).all())
+        all_covered = False
 
     u_acc = torch.empty((bs, gamma), device=dev, dtype=torch.float32).uniform_(
         generator=rng
@@ -1448,7 +1497,7 @@ def lossless_sparse_rejection_sample(
         rm_k = ranks >= tk_eff
         rm_p = (cum_p - p_raw) > top_ps.view(bs, 1, 1)
         rm_mp = p_raw < (p_raw[..., :1] * min_ps.view(bs, 1, 1))
-        rm = rm_k | rm_p | rm_mp
+        rm = rm_k | rm_p | rm_mp | (~strict_gt)
         rm[..., 0] = False
 
         p_tgt = p_raw.masked_fill(rm, 0.0)
@@ -1490,6 +1539,10 @@ def lossless_sparse_rejection_sample(
         res_norm = torch.where(
             res_sum > 1.0e-12, res_p / res_sum.clamp_min(1.0e-20), p_b
         )
+        # Order support by ascending token ID so inverse-CDF matches full-vocab Fallback C on identical RNG coins.
+        bon_id_order = ids_b.argsort(dim=-1)
+        ids_b = ids_b.gather(1, bon_id_order)
+        res_norm = res_norm.gather(1, bon_id_order)
         chosen_col = _sample_categorical_from_cdf(res_norm, u_bon)
         bonus = ids_b.gather(1, chosen_col.unsqueeze(1)).squeeze(1)
         return accept_len, bonus
@@ -1505,7 +1558,7 @@ def lossless_sparse_rejection_sample(
             y_lg / temps.view(bs, 1).clamp_min(1.0e-5) - lse_full[:, :gamma, 0]
         )
         if bool(is_greedy.any()):
-            top1_ids = tgt_ids[:, :gamma, 0]
+            top1_ids = lg_3d[:, :gamma, :].argmax(dim=-1)
             p_y_greedy = (top1_ids == y_prop).float()
             p_y = torch.where(is_greedy.view(bs, 1), p_y_greedy, p_y)
 
@@ -1518,7 +1571,7 @@ def lossless_sparse_rejection_sample(
         lse_bon = lse_full.gather(1, s_b.view(bs, 1, 1)).squeeze(1)  # [bs, 1]
         p_b = torch.exp(lg_bon.float() / temps.view(bs, 1).clamp_min(1.0e-5) - lse_bon)
         if bool(is_greedy.any()):
-            top1_bon = tgt_ids.gather(1, s_b.view(bs, 1, 1)).squeeze(-1)  # [bs, 1]
+            top1_bon = lg_bon.argmax(dim=-1, keepdim=True)  # [bs, 1]
             one_hot_b = torch.zeros_like(p_b).scatter_(1, top1_bon, 1.0)
             p_b = torch.where(is_greedy.view(bs, 1), one_hot_b, p_b)
     else:

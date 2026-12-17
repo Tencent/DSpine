@@ -414,6 +414,222 @@ def test_lossless_sampler_mixed_batch_topk_neg1_and_minp():
     assert bool(((bon_full >= 0) & (bon_full < V)).all().item())
 
 
+def _dense_full_vocab_oracle(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    cand_ids: torch.Tensor,
+    q_cand: torch.Tensor,
+    temps: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    is_greedy: torch.Tensor,
+    seed: int,
+):
+    """Independent full-vocabulary dense rejection + residual sampler with identical RNG draws."""
+    bs, B_ver = candidates.shape
+    gamma = B_ver - 1
+    V = target_logits.shape[-1]
+    dev = candidates.device
+    rng = torch.Generator(device=dev).manual_seed(seed)
+    u_acc = torch.empty((bs, gamma), device=dev, dtype=torch.float32).uniform_(
+        generator=rng
+    )
+    u_bon = torch.empty((bs, 1), device=dev, dtype=torch.float32).uniform_(
+        generator=rng
+    )
+
+    lg_3d = target_logits.view(bs, B_ver, V)
+    p_steps = []
+    for s in range(B_ver):
+        lg = lg_3d[:, s, :]
+        scaled = lg.float() / temps.view(bs, 1).clamp_min(1.0e-5)
+        p = torch.softmax(scaled - scaled.amax(dim=-1, keepdim=True), dim=-1)
+        _, sidx = lg.sort(dim=-1, descending=True, stable=True)
+        sp = p.gather(-1, sidx)
+        ranks = torch.arange(V, device=dev, dtype=torch.int32).view(1, V)
+        tk_eff = torch.where(top_ks > 0, top_ks, V).view(bs, 1)
+        cum_p = sp.cumsum(dim=-1)
+        rm = (
+            (ranks >= tk_eff)
+            | ((cum_p - sp) > top_ps.view(bs, 1))
+            | (sp < (sp[:, :1] * min_ps.view(bs, 1)))
+        )
+        rm[:, 0] = False
+        sp = sp.masked_fill(rm, 0.0)
+        sp = sp / sp.sum(dim=-1, keepdim=True).clamp_min(1.0e-20)
+        p_filt = torch.zeros_like(p).scatter_(-1, sidx, sp)
+        if bool(is_greedy.any()):
+            top1 = lg.argmax(dim=-1, keepdim=True)
+            one_hot = torch.zeros_like(p_filt).scatter_(1, top1, 1.0)
+            p_filt = torch.where(is_greedy.view(bs, 1), one_hot, p_filt)
+        p_steps.append(p_filt)
+
+    p_all = torch.stack(p_steps, dim=1)  # [bs, B_ver, V]
+    y_prop = candidates[:, 1:]
+    c_ids64 = cand_ids.to(torch.int64)
+    p_y = p_all[:, :gamma, :].gather(-1, y_prop.unsqueeze(-1)).squeeze(-1)
+    q_y = (q_cand * (c_ids64 == y_prop.unsqueeze(-1)).float()).sum(dim=-1)
+    acc_ok = u_acc < (p_y / q_y.clamp_min(1.0e-20)).clamp_max(1.0)
+    accept_len = acc_ok.to(torch.int32).cumprod(dim=1).sum(dim=1).to(torch.int32)
+
+    s_b = accept_len.to(torch.int64)
+    p_b = p_all.gather(1, s_b.view(bs, 1, 1).expand(bs, 1, V)).squeeze(1)
+    s_clamped = s_b.clamp_max(gamma - 1)
+    K_cand = c_ids64.shape[-1]
+    c_b = c_ids64.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(1)
+    q_b = q_cand.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(1)
+    q_b_active = torch.where((s_b < gamma).unsqueeze(1), q_b, torch.zeros_like(q_b))
+    p_res = p_b.clone()
+    p_res.scatter_add_(1, c_b, -q_b_active)
+    p_res.clamp_min_(0.0)
+    r_sum = p_res.sum(dim=-1, keepdim=True)
+    p_res = torch.where(r_sum > 1.0e-12, p_res / r_sum.clamp_min(1.0e-20), p_b)
+    cdf = p_res.cumsum(dim=-1)
+    hit = (cdf > u_bon) & (p_res > 0.0)
+    first_hit = torch.where(hit, torch.arange(V, device=dev).unsqueeze(0), V).amin(
+        dim=-1
+    )
+    bonus = torch.where(hit.any(dim=-1), first_hit, p_res.argmax(dim=-1))
+    return accept_len, bonus, p_all
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pr28_5_peaks_same_tile",
+        "12_peaks_same_tile_topk20",
+        "12_peaks_same_tile_topp_decoy",
+        "12_peaks_same_tile_minp",
+        "bf16_cutoff_ties_and_grammar_inf",
+        "flat_equal_logits",
+    ],
+)
+def test_lossless_sampler_same_tile_peaks_and_boundary_cases(case: str):
+    """Regression test for same-tile peak collisions (PR #28 counterexample) and BF16 boundary ties."""
+    dev = torch.device("cuda:0")
+    V = 248_320
+    BLOCK = 1024
+    TILES = (V + BLOCK - 1) // BLOCK  # 243
+    B_ver, gamma, K_cand = 8, 7, 32
+
+    bs = 16  # 16 independent Monte-Carlo rows sharing identical adversarial logits
+    logits_1row = torch.full((V,), -30.0, device=dev, dtype=torch.bfloat16)
+    temp_val, top_k_val, top_p_val, min_p_val, max_req_tk = 0.6, 20, 0.95, 0.0, 20
+
+    def same_tile_ids(n_ids: int, tile: int = 0) -> list[int]:
+        out = []
+        grp = 0
+        while len(out) < n_ids:
+            for lane in range(4):
+                tid = (grp * TILES + tile) * 4 + lane
+                assert tid < V and ((tid // 4) % TILES) == tile
+                out.append(tid)
+                if len(out) == n_ids:
+                    break
+            grp += 1
+        return out
+
+    if case == "pr28_5_peaks_same_tile":
+        peaks = [0, 1, 2, 3, 4 * TILES]
+        for rank, tid in enumerate(peaks):
+            logits_1row[tid] = 5.0 - rank / 32.0
+        proposed_target = peaks[-1]
+    elif case == "12_peaks_same_tile_topk20":
+        # Exceeds TOP_T = 8 in a single tile; certificate must trigger Exact Fallback C.
+        peaks = same_tile_ids(12, tile=0)
+        for rank, tid in enumerate(peaks):
+            logits_1row[tid] = 5.0 - rank / 32.0
+        proposed_target = peaks[-1]
+    elif case == "12_peaks_same_tile_topp_decoy":
+        # 9 peaks in tile 0 where 9th peak (dropped by tile 0) exceeds decoy peaks in tiles 1..3,
+        # while tile survivors alone would have summed >= top_p = 0.95 without strict M_outside certificate!
+        peaks = same_tile_ids(9, tile=0)
+        for tid in peaks[:8]:
+            logits_1row[tid] = 4.0  # 8 equal high peaks
+        logits_1row[peaks[8]] = 3.5  # 9th peak in tile 0 (belongs inside top_p=0.95!)
+        for decoy_tile in (1, 2, 3):
+            logits_1row[decoy_tile * 4] = 3.25  # smaller decoys in other tiles
+        temp_val, top_k_val, top_p_val, max_req_tk = 0.5, -1, 0.95, -1
+        proposed_target = peaks[8]
+    elif case == "12_peaks_same_tile_minp":
+        peaks = same_tile_ids(12, tile=7)
+        for rank, tid in enumerate(peaks):
+            logits_1row[tid] = 5.0 - rank / 16.0
+        temp_val, top_k_val, top_p_val, min_p_val, max_req_tk = 1.0, -1, 1.0, 0.15, -1
+        proposed_target = peaks[9]
+    elif case == "bf16_cutoff_ties_and_grammar_inf":
+        logits_1row.fill_(-float("inf"))
+        peaks = same_tile_ids(10, tile=3) + same_tile_ids(15, tile=5)
+        for tid in peaks:
+            logits_1row[tid] = 2.5  # 25 tied BF16 tokens across 2 tiles with top_k=20
+        temp_val, top_k_val, top_p_val, max_req_tk = 0.8, 20, 1.0, 20
+        proposed_target = sorted(peaks)[19]
+    else:  # flat_equal_logits
+        logits_1row.zero_()
+        temp_val, top_k_val, top_p_val, max_req_tk = 1.0, 12, 1.0, 12
+        proposed_target = 11
+
+    logits = logits_1row.view(1, 1, V).expand(bs, B_ver, V).contiguous().view(-1, V)
+
+    # Draft proposes `proposed_target` with q = 0.5 (and another token with q = 0.5) so both
+    # rejection acceptance `min(1, p(proposed_target)/0.5)` and residual bonus `(p - q)_+` test `proposed_target`.
+    cand_ids = torch.zeros((bs, gamma, K_cand), device=dev, dtype=torch.int32)
+    for k in range(K_cand):
+        cand_ids[:, :, k] = k
+    cand_ids[:, :, 0] = proposed_target
+    cand_ids[:, :, 1] = (proposed_target + 1) % V
+    q_cand = torch.zeros((bs, gamma, K_cand), device=dev, dtype=torch.float32)
+    q_cand[:, :, 0] = 0.5
+    q_cand[:, :, 1] = 0.5
+    candidates = torch.zeros((bs, B_ver), device=dev, dtype=torch.int64)
+    candidates[:, 1:] = proposed_target
+
+    temps = torch.full((bs,), temp_val, device=dev, dtype=torch.float32)
+    top_ks = torch.full((bs,), top_k_val, device=dev, dtype=torch.int32)
+    top_ps = torch.full((bs,), top_p_val, device=dev, dtype=torch.float32)
+    min_ps = torch.full((bs,), min_p_val, device=dev, dtype=torch.float32)
+    is_greedy = torch.zeros((bs,), device=dev, dtype=torch.bool)
+    s1_v = torch.empty((bs * B_ver, 2928), device=dev, dtype=torch.float32)
+    s1_i = torch.empty((bs * B_ver, 2928), device=dev, dtype=torch.int32)
+
+    for seed in (101, 202, 303, 404):
+        exp_acc, exp_bon, p_all = _dense_full_vocab_oracle(
+            candidates=candidates,
+            target_logits=logits,
+            cand_ids=cand_ids,
+            q_cand=q_cand,
+            temps=temps,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            min_ps=min_ps,
+            is_greedy=is_greedy,
+            seed=seed,
+        )
+        if case == "pr28_5_peaks_same_tile":
+            assert float(p_all[0, 0, proposed_target].item()) > 0.17
+
+        act_acc, act_bon = lossless_sparse_rejection_sample(
+            candidates=candidates,
+            target_logits=logits,
+            cand_ids=cand_ids,
+            q_cand=q_cand,
+            temps=temps,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            min_ps=min_ps,
+            is_greedy=is_greedy,
+            max_req_top_k=max_req_tk,
+            stage1_vals_buf=s1_v,
+            stage1_ids_buf=s1_i,
+            rng=torch.Generator(device=dev).manual_seed(seed),
+        )
+        assert torch.equal(act_acc, exp_acc), (case, seed, act_acc, exp_acc)
+        assert torch.equal(act_bon, exp_bon), (case, seed, act_bon, exp_bon)
+
+
 def _build_synthetic_draft_state(cfg: Qwen4DSpine2Config, dev: torch.device):
     H = cfg.hidden_size
     sd = {}
