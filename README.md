@@ -36,7 +36,7 @@ modeled during parallel drafting.
 | --- | --- |
 | `Qwen3-8B` | [tencent/Qwen3-8B-DSpine-b16](https://huggingface.co/tencent/Qwen3-8B-DSpine-b16) |
 | `Qwen3.8-27B` | [tencent/Qwen3.8-27B-DSpine-b16](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16) |
-| `Qwen4-35B-A3B` | [tencent/Qwen4-35B-A3B-DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) |
+| `Qwen4-35B-A3B` | [tencent/Qwen4-35B-A3B-DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) |
 
 ## Results
 
