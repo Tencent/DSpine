@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-dspine"
-version = "0.2.0"
+version = "0.3.0"
 description = "DSpine speculative decoding for SGLang, as an SGLang plugin"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["License.txt"]
 requires-python = ">=3.11"
 # Built and tested against this exact release: the plugin subclasses SGLang internals.
-dependencies = ["sglang==0.5.22", "torch==2.14.1", "flashinfer-python==0.7.1", "ninja"]
+dependencies = ["sglang==1.0.0", "torch==2.14.1", "flashinfer-python==0.7.4", "ninja"]
 
 [project.optional-dependencies]
 test = ["pytest", "scipy"]

@@ -1,4 +1,4 @@
-"""CPU tests for DSPINE registration and hooks against SGLang 0.5.22.
+"""CPU tests for DSPINE registration and hooks against SGLang 1.0.0.
 Verify algorithm behavior, draft architecture registration, and applied hooks."""
 
 import types
@@ -167,7 +167,7 @@ def _server_args(**overrides):
 
 
 def test_worker_constructor_matches_the_installed_base():
-    # SGLang 0.5.22 resolves parallel state through runtime_context.
+    # SGLang 1.0.0 resolves parallel state through runtime_context.
     # Keep the constructor signature aligned with DFlashWorkerV2.
     import inspect
 

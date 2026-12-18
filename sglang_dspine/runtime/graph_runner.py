@@ -1,4 +1,4 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine serving on SGLang 1.0.0."""
 
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,

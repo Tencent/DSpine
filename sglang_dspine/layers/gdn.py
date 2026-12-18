@@ -1,4 +1,4 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine serving on SGLang 1.0.0."""
 
 import triton
 import triton.language as tl
@@ -80,6 +80,14 @@ def packed_conv_output(x, indptr, tokens):
     return result
 
 
+def around_validate_layout(original, model_runner, *args, **kwargs):
+    from sglang_dspine.spec import is_dspine
+
+    if is_dspine(model_runner.spec_algorithm):
+        return None
+    return original(model_runner, *args, **kwargs)
+
+
 def after_backend_init(result, backend, model_runner, *args, **kwargs):
     from sglang_dspine.spec import is_dspine
 
@@ -103,8 +111,12 @@ def around_extend(original, backend, layer, forward_batch, mixed_qkv, a, b, **kw
         raise ValueError("Ragged GDN adapter does not accept a caller-owned output")
     fm = backend.forward_metadata
     if fm.retrieve_parent_token is not None or backend.mis_metadata is not None:
-        raise ValueError("Ragged GDN supports linear chains without MIS")
-    state = backend.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        raise ValueError("Ragged GDN supports linear chains without multi-item scoring")
+    state = (
+        backend.state_layer_cache(layer.layer_id)
+        if hasattr(backend, "state_layer_cache")
+        else backend.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+    )
     if not isinstance(state, MambaPool.SpeculativeState):
         raise ValueError("Ragged GDN requires the speculative state pool")
     indptr = fm.query_start_loc
@@ -135,12 +147,17 @@ def around_extend(original, backend, layer, forward_batch, mixed_qkv, a, b, **kw
     q = q.view(1, -1, layer.num_q_heads, layer.head_q_dim)
     k = k.view(1, -1, layer.num_k_heads, layer.head_k_dim)
     v = v.view(1, -1, layer.num_v_heads, layer.head_v_dim)
-    pool = backend.req_to_token_pool.mamba_pool
+    pool = getattr(backend, "state_pool", None) or backend.req_to_token_pool.mamba_pool
     if state.replayssm_d is not None:
         if getattr(pool, "replayssm_spec_fold", False) or getattr(
             pool, "replayssm_is_kda", False
         ):
             raise ValueError("Ragged GDN requires the native compact circular ring")
+        replay_indices = (
+            fm.replayssm_ring_indices
+            if getattr(fm, "replayssm_ring_indices", None) is not None
+            else forward_batch.req_pool_indices
+        )
         return backend._replayssm_target_verify(
             layer=layer,
             query=q,
@@ -151,7 +168,7 @@ def around_extend(original, backend, layer, forward_batch, mixed_qkv, a, b, **kw
             mamba_pool=pool,
             layer_cache=state,
             cache_indices=slots,
-            replay_indices=forward_batch.req_pool_indices,
+            replay_indices=replay_indices,
             query_start_loc=indptr,
             draft_token_num=steps,
         )
@@ -179,6 +196,7 @@ def around_extend(original, backend, layer, forward_batch, mixed_qkv, a, b, **kw
 TARGETS = (
     "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend.__init__",
     "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend.forward_extend",
+    "sglang.srt.layers.attention.linear.gdn_backend._validate_gdn_target_verify_layout",
 )
 
 
@@ -187,3 +205,4 @@ def register_ragged_gdn_hooks():
 
     HookRegistry.register(TARGETS[0], after_backend_init, HookType.AFTER)
     HookRegistry.register(TARGETS[1], around_extend, HookType.AROUND)
+    HookRegistry.register(TARGETS[2], around_validate_layout, HookType.AROUND)

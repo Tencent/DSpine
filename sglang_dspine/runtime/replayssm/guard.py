@@ -17,6 +17,8 @@ def assert_active_empty(
     RING_SLOTS: tl.constexpr,
     COUNT: tl.constexpr,
     BLOCK: tl.constexpr,
+    STRIDE_WP: tl.constexpr = 1,
+    STRIDE_FL: tl.constexpr = 1,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     active = row < N
@@ -27,8 +29,8 @@ def assert_active_empty(
     nonnull = in_req & ~null
     in_ring = nonnull & (request < RING_SLOTS)
     valid = in_ring & (state < STATE_SLOTS)
-    wp = tl.load(WP + request, mask=valid, other=0)
-    flag = tl.load(FLAGS + request, mask=valid, other=0)
+    wp = tl.load(WP + request * STRIDE_WP, mask=valid, other=0)
+    flag = tl.load(FLAGS + request * STRIDE_FL, mask=valid, other=0)
     bad = active & ~in_req | nonnull & (~valid | ((wp != 0) | (flag != 0)))
     tl.device_assert(
         tl.sum(bad.to(tl.int32), 0) == 0,
@@ -56,6 +58,8 @@ def launch(torch, requests, mapping, wp, flags, counts, *, bs, state_slots, coun
         RING_SLOTS=wp.shape[0],
         COUNT=count,
         BLOCK=128,
+        STRIDE_WP=wp.stride(0),
+        STRIDE_FL=flags.stride(0),
         num_warps=1,
         debug=True,
     )

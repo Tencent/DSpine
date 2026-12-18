@@ -1,4 +1,4 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine serving on SGLang 1.0.0."""
 
 import logging
 
@@ -118,9 +118,7 @@ def sample_capped_chain_from_probs(
             f"Sampled ragged adapter requires target [B,{width},V] with width >= 2"
         )
     if draft_probs.shape != (bs, width - 1, vocab):
-        raise ValueError(
-            f"Sampled ragged adapter requires draft q [B,{width - 1},V]"
-        )
+        raise ValueError(f"Sampled ragged adapter requires draft q [B,{width - 1},V]")
     if verify_lens.shape != (bs,) or uniforms.shape != (bs, width - 1):
         raise ValueError("Invalid cap or uniform layout")
     if uniform_final.shape != (bs,) or prefix_lens.shape != (bs,):
@@ -196,7 +194,9 @@ def accept_sampled_prefix(
         raise RuntimeError("Sampled caps require the current sampled proposal and q")
     width = int(worker.block_size)
     if width < 2 or candidates.shape != (bs, width):
-        raise ValueError("Sampled caps require full proposal storage with block size >= 2")
+        raise ValueError(
+            "Sampled caps require full proposal storage with block size >= 2"
+        )
     if next_token_logits.shape[0] != bs * width:
         raise ValueError("Target output must retain the full mapped row envelope")
     target_probs = build_dspine_target_probs(

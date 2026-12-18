@@ -64,6 +64,9 @@ def empty_history_normal_kernel(
     IS_FLUSH: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    STRIDE_WP: tl.constexpr = 1,
+    STRIDE_CB: tl.constexpr = 1,
+    STRIDE_FL: tl.constexpr = 1,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -84,7 +87,7 @@ def empty_history_normal_kernel(
     if IS_FLUSH:
         if state_idx <= NULL_BLOCK_ID:
             return
-        b_is_flush = tl.load(is_flush_flags + replay_idx) != 0
+        b_is_flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL) != 0
         if not b_is_flush:
             return
     else:
@@ -96,11 +99,11 @@ def empty_history_normal_kernel(
                 mask=full_mask,
             )
             return
-        b_is_flush = tl.load(is_flush_flags + replay_idx) != 0
+        b_is_flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL) != 0
         if b_is_flush:
             return
-    b_write_pos = tl.load(write_pos + replay_idx).to(tl.int64)
-    b_cache_base = tl.load(cache_base + replay_idx).to(tl.int32)
+    b_write_pos = tl.load(write_pos + replay_idx * STRIDE_WP).to(tl.int64)
+    b_cache_base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
     out_mask = mask_s[:, None] & mask_v[None, :]
     b_wp_i = b_write_pos.to(tl.int32)
     cache_valid = o_c < b_write_pos
@@ -166,9 +169,9 @@ def empty_history_normal_kernel(
         q_precise = q_tile * (q_rnorm * scale)[:, None]
         k_precise = k_tile * k_rnorm[:, None]
         k_store_tile = k_precise.to(k_cache.dtype.element_ty)
-        k_residual_tile = (k_precise - k_store_tile.to(tl.float32)).to(
-            k.dtype.element_ty
-        )
+        k_residual_tile = tl.fma(
+            k_tile, k_rnorm[:, None], -k_store_tile.to(tl.float32)
+        ).to(k.dtype.element_ty)
         if STATE_FP32:
             q_tile = q_precise
             k_tile = k_precise
@@ -231,23 +234,6 @@ def empty_history_normal_kernel(
                 + o_kt[None, :]
             )
             tl.store(p_cur_k, k_store_tile, mask=spec_kt_mask)
-    if not IS_FLUSH:
-        hw_q = tl.inline_asm_elementwise(
-            "add.rn.f32 $0, $1, 0f00000000;",
-            constraints="=f,f",
-            args=[hw_q],
-            dtype=tl.float32,
-            is_pure=True,
-            pack=1,
-        )
-        hw_k = tl.inline_asm_elementwise(
-            "add.rn.f32 $0, $1, 0f00000000;",
-            constraints="=f,f",
-            args=[hw_k],
-            dtype=tl.float32,
-            is_pure=True,
-            pack=1,
-        )
     lower = (o_s[:, None] > o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
     diff_ij = G_s[:, None] - G_s[None, :]
     A_mat = tl.where(lower, beta_s[:, None] * tl.exp(diff_ij) * kk_mat, 0.0)
@@ -255,7 +241,9 @@ def empty_history_normal_kernel(
     for ii in range(2, BS):
         row = tl.sum(tl.where((o_s == ii)[:, None], -A_mat, 0.0), axis=0)
         row = tl.where(o_s < ii, row, 0.0)
-        row = row + tl.sum(row[:, None] * b_Ai, axis=0)
+        row = row + tl.sum(
+            row[:, None] * tl.where((o_s < ii)[:, None], b_Ai, 0.0), axis=0
+        )
         b_Ai = tl.where((o_s == ii)[:, None], row, b_Ai)
     T_mat = b_Ai + (o_s[:, None] == o_s[None, :]).to(tl.float32)
     p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
@@ -267,7 +255,9 @@ def empty_history_normal_kernel(
     for j in tl.static_range(BS):
         Rj = tl.sum(tl.where((o_s == j)[None, :], R_mat, 0.0), axis=1)
         Tj = tl.sum(tl.where((o_s == j)[None, :], T_mat, 0.0), axis=1)
-        D_spec += Rj[:, None] * Tj[None, :]
+        D_spec = tl.where(
+            (o_s >= j)[None, :], tl.fma(Rj[:, None], Tj[None, :], D_spec), D_spec
+        )
     causalF = (o_s[:, None] <= o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
     diff_ji = G_s[None, :] - G_s[:, None]
     F_mat = tl.where(causalF, tl.exp(diff_ji) * kq_mat, 0.0)
@@ -275,7 +265,7 @@ def empty_history_normal_kernel(
     for j in tl.static_range(BS):
         Dj = tl.sum(tl.where((o_s == j)[None, :], D_spec, 0.0), axis=1)
         Fj = tl.sum(tl.where((o_s == j)[:, None], F_mat, 0.0), axis=0)
-        DF += Dj[:, None] * Fj[None, :]
+        DF = tl.where((o_s >= j)[None, :], tl.fma(Dj[:, None], Fj[None, :], DF), DF)
     O_tile = expG_s[None, :] * hw_q + DF
     tl.store(p_o, tl.trans(O_tile).to(p_o.dtype.element_ty), mask=out_mask)
     spec_pos = b_write_pos + o_s

@@ -1,4 +1,4 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine serving on SGLang 1.0.0."""
 
 import copy
 import logging
@@ -96,7 +96,6 @@ class VerifyCaps:
         self.full = int(worker.block_size)
         profile_kwargs = {}
         if self.tp is not None:
-
             from sglang_dspine.verification.policy import execution_identity
 
             size = int(self.tp.group.world_size)
@@ -177,7 +176,9 @@ class VerifyCaps:
     def policy_for_mode(self, mode):
         # Old controller fixtures only supply self.policy; legacy files have no
         # overrides. Retain their shared policy without inheriting a last mode.
-        return getattr(self, "mode_policies", {}).get(mode, getattr(self, "default_policy", self.policy))
+        return getattr(self, "mode_policies", {}).get(
+            mode, getattr(self, "default_policy", self.policy)
+        )
 
     def begin(self, batch):
         greedy = (
@@ -235,7 +236,7 @@ class VerifyCaps:
             "draft_token_num",
             "num_tokens_per_req",
             "num_tokens_for_logprob_per_req",
-            "kv_loc_cols",
+            "iteration_cols",
         )
         self.saved_input = (
             verify_input,
@@ -252,7 +253,7 @@ class VerifyCaps:
         verify_input.draft_token_num = width
         verify_input.num_tokens_per_req = width
         verify_input.num_tokens_for_logprob_per_req = width
-        verify_input.kv_loc_cols = slice(0, width)
+        verify_input.iteration_cols = slice(0, width)
         batch.out_cache_loc = (
             batch.out_cache_loc.view(bs, full)[:, :width].contiguous().view(-1)
         )
@@ -338,6 +339,9 @@ class VerifyCaps:
         draft_input,
         prefix_lens,
         bs,
+        target_predict=None,
+        cutoff_verify_lens=None,
+        verify_shard=None,
     ):
         if self.executed_width != self.active:
             raise RuntimeError(
@@ -351,7 +355,7 @@ class VerifyCaps:
                 self._sampled_cap_lens[key] = torch.full(
                     (bs,), self.active, device=candidates.device, dtype=torch.int32
                 )
-            return accept_sampled_prefix(
+            sampled_out = accept_sampled_prefix(
                 self,
                 candidates=candidates,
                 next_token_logits=next_token_logits,
@@ -360,7 +364,12 @@ class VerifyCaps:
                 bs=bs,
                 verify_lens=self._sampled_cap_lens[key],
             )
-        top1 = torch.argmax(next_token_logits, dim=-1).view(bs, self.full)
+            return (*sampled_out, None)
+        top1 = (
+            target_predict
+            if target_predict is not None
+            else torch.argmax(next_token_logits, dim=-1)
+        ).view(bs, self.full)
         (accept, commit, bonus, output, new_seq) = (
             self.worker._next_accept_bonus_buffers(bs)
         )
@@ -377,7 +386,7 @@ class VerifyCaps:
             CAP=self.active,
             WIDTH=triton.next_power_of_2(self.full),
         )
-        return (accept, commit, bonus, output, new_seq)
+        return (accept, commit, bonus, output, new_seq, None)
 
 
 def active_controller():
@@ -403,6 +412,7 @@ def around_target(original, target_worker, *args, **kwargs):
 
 def register_verify_cap_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
     from sglang_dspine.sampling.compact import around_verify_logits_adjustments
 
     HookRegistry.register(

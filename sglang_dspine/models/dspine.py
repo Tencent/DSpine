@@ -1,4 +1,4 @@
-"""DSpine serving on SGLang 0.5.22."""
+"""DSpine serving on SGLang 1.0.0."""
 
 from __future__ import annotations
 
@@ -586,7 +586,7 @@ _STACKED_NAMES = (
 
 
 def _loader_param_name(short: str) -> str:
-    """The parameter a (``model.``-stripped) checkpoint name lands in under SGLang 0.5.22's
+    """The parameter a (``model.``-stripped) checkpoint name lands in under SGLang 1.0.0's
     DFlashDraftModel.load_weights."""
     for weight_name, param_name in _STACKED_NAMES:
         if f".{weight_name}." in short:

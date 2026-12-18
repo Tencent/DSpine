@@ -1,7 +1,15 @@
-"""One plugin entry point for DSpine on SGLang 0.5.22."""
+"""One plugin entry point for DSpine (Qwen3, Qwen3.8, and Qwen4-DSpine2) on SGLang."""
 
+import importlib
+
+from sglang_dspine.qwen4.config import (
+    is_qwen4_dspine2_draft_config,
+    register_qwen4_config_aliases,
+)
 from sglang_dspine.spec import (
     ALGORITHM,
+    ALGORITHM_V2,
+    DSpine2SpecAlgo,
     DSpineSpecAlgo,
     handle_dspine_server_args,
     is_dspine,
@@ -16,7 +24,26 @@ HOOK_TARGETS = {
     "config_draft_model": "sglang.srt.configs.model_config.ModelConfig._config_draft_model",
     "dflash_sampling_verify": "sglang.srt.speculative.dflash_worker_v2.compute_dflash_sampling_correct_drafts_and_bonus",
 }
+_DRAFT_KV_RING_TARGET = (
+    "sglang.srt.speculative.dflash_draft_ring.draft_kv_ring_pool_rows_from_config"
+)
 _registered = False
+
+
+def _target_exists(dotted_target: str) -> bool:
+    parts = dotted_target.split(".")
+    for split in range(len(parts) - 1, 0, -1):
+        mod_name = ".".join(parts[:split])
+        try:
+            obj = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        for attr in parts[split:]:
+            if not hasattr(obj, attr):
+                return False
+            obj = getattr(obj, attr)
+        return True
+    return False
 
 
 def after_handle_speculative_decoding(result, server_args, *args, **kwargs):
@@ -37,9 +64,12 @@ def around_spec_need_hidden_states(original, *args, **kwargs):
 
 def around_decode_cuda_graph_runner_cls(original, model_runner, *args, **kwargs):
     if model_runner.is_draft_worker and is_dspine(model_runner.spec_algorithm):
-        from sglang_dspine.runtime.graph_runner import DSpineDraftCudaGraphRunner
+        model_cfg = getattr(model_runner, "model_config", None)
+        hf_cfg = getattr(model_cfg, "hf_config", None)
+        if not is_qwen4_dspine2_draft_config(hf_cfg):
+            from sglang_dspine.runtime.graph_runner import DSpineDraftCudaGraphRunner
 
-        return DSpineDraftCudaGraphRunner
+            return DSpineDraftCudaGraphRunner
     return original(model_runner, *args, **kwargs)
 
 
@@ -56,6 +86,15 @@ def around_dflash_sampling_verify(original, *args, **kwargs):
 
         return accept_dspine_sampled_round(*args, **kwargs)
     return original(*args, **kwargs)
+
+
+def around_draft_kv_ring_pool_rows(original, draft_hf_config, *args, **kwargs):
+    dflash_cfg = getattr(draft_hf_config, "dflash_config", None)
+    if is_qwen4_dspine2_draft_config(draft_hf_config) or (
+        isinstance(dflash_cfg, dict) and dflash_cfg.get("zero_draft_kv")
+    ):
+        return 0
+    return original(draft_hf_config, *args, **kwargs)
 
 
 def around_seeded_sampler(
@@ -85,13 +124,22 @@ def register():
     from sglang_dspine.layers import head
     from sglang_dspine.layers.gdn import register_ragged_gdn_hooks
     from sglang_dspine.layers.layout import register_bf16_layout_hook
+    from sglang_dspine.qwen4.qsa_ring_compat import register_qwen4_qsa_ring_hooks
     from sglang_dspine.runtime.replayssm import hooks as replay
     from sglang_dspine.verification.caps import register_verify_cap_hooks
     from sglang_dspine.verification.mrope import around_spec_mrope_positions
 
-    if "DSpineDraftModel" not in ModelRegistry.models:
-        ModelRegistry.register("sglang_dspine.models", strict=True)
-    hooks = (
+    register_qwen4_config_aliases()
+    if (
+        "DSpineDraftModel" not in ModelRegistry.models
+        or "Qwen4DSpine2DraftModel" not in ModelRegistry.models
+    ):
+        ModelRegistry.register(
+            "sglang_dspine.models",
+            overwrite="DSpineDraftModel" in ModelRegistry.models,
+            strict=True,
+        )
+    hooks = [
         (
             "sglang.srt.model_executor.forward_batch_info.ForwardBatch.compute_spec_mrope_positions",
             around_spec_mrope_positions,
@@ -123,11 +171,6 @@ def register():
             HookType.AROUND,
         ),
         (
-            HOOK_TARGETS["dflash_sampling_verify"],
-            around_dflash_sampling_verify,
-            HookType.AROUND,
-        ),
-        (
             "sglang.srt.model_executor.runner_backend.full_cuda_graph_backend.FullCudaGraphBackend.capture_one",
             head.around_capture,
             HookType.AROUND,
@@ -137,15 +180,37 @@ def register():
             head.around_cleanup,
             HookType.AROUND,
         ),
-    )
+    ]
+    if _target_exists(HOOK_TARGETS["dflash_sampling_verify"]):
+        hooks.append(
+            (
+                HOOK_TARGETS["dflash_sampling_verify"],
+                around_dflash_sampling_verify,
+                HookType.AROUND,
+            )
+        )
+    if _target_exists(_DRAFT_KV_RING_TARGET):
+        hooks.append(
+            (
+                _DRAFT_KV_RING_TARGET,
+                around_draft_kv_ring_pool_rows,
+                HookType.AROUND,
+            )
+        )
     for target, hook, kind in hooks:
-        HookRegistry.register(target, hook, kind)
+        if _target_exists(target):
+            HookRegistry.register(target, hook, kind)
     register_verify_cap_hooks()
     register_ragged_gdn_hooks()
     register_bf16_layout_hook()
+    register_qwen4_qsa_ring_hooks()
     replay.register()
     if registered_spec(ALGORITHM) is None:
         SpeculativeAlgorithm.register(
             ALGORITHM, supports_overlap=True, spec_class=DSpineSpecAlgo
+        )(worker_factory)
+    if registered_spec(ALGORITHM_V2) is None:
+        SpeculativeAlgorithm.register(
+            ALGORITHM_V2, supports_overlap=True, spec_class=DSpine2SpecAlgo
         )(worker_factory)
     _registered = True

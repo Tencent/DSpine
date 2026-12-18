@@ -43,6 +43,7 @@ def _worker(group):
     worker.device = "cpu"
     worker._accept_bonus_buffer_cap = 0
     worker._accept_bonus_buffer_slot = 0
+    worker._megakernel_bcast = None
     return worker
 
 
@@ -115,15 +116,17 @@ def test_real_parent_accepts_once_and_reuses_native_sync(monkeypatch, sync, mode
         if sampled:
             actual_q = worker._dspine_verify.call_args.kwargs
             assert (
-                actual_q["q_rows"].data_ptr()
-                == worker._dspine_sampler.q_out.data_ptr()
+                actual_q["q_rows"].data_ptr() == worker._dspine_sampler.q_out.data_ptr()
             )
             assert (
                 actual_q["candidate_ids"].data_ptr()
                 == worker._dspine_sampler.candidate_out.data_ptr()
             )
         native_enabled = sync == "all" or (sync == "rng" and sampled)
-        assert group.calls == (2 if sampled and native_enabled else 1)
+        expected_calls = (
+            (3 if mode == "selector" else 2) if sampled and native_enabled else 1
+        )
+        assert group.calls == expected_calls
         assert bool(worker._dspine_tp._accept_packets) == (not native_enabled)
         results.append(result)
     for leader, follower in zip(*results):
