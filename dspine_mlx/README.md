@@ -203,7 +203,11 @@ runs with any standard MLX build of Qwen4-35B-A3B on oMLX or `mlx-vlm`
 (`dspine_mlx/qwen4/`):
 
 ```bash
+# fast engine: oMLX 0.8.7 (this wheel is for Python 3.12, macOS 15 or newer)
+pip install "omlx @ https://github.com/jundot/omlx/releases/download/v0.8.7/omlx-0.8.7-cp312-cp312-macosx_15_0_universal2.whl" -e dspine_mlx
+# or the mlx-vlm engine, in its own environment
 pip install -e "dspine_mlx[qwen4]"
+
 dspine2-generate --target mlx-community/Qwen4-35B-A3B-4bit \
   --prompt "Write a merge sort in Python." --baseline
 ```
