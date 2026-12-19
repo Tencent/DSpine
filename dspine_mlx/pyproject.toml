@@ -17,9 +17,12 @@ dependencies = [
 [project.optional-dependencies]
 # SGLang 0.5.18 has no macOS wheel; build it from source first (see README).
 sglang = ["sglang==0.5.18"]
+# DSpine2 with Qwen4-35B-A3B targets.
+qwen4 = ["mlx-vlm==0.8.5"]
 
 [project.scripts]
 dspine-generate = "dspine_mlx.generate:main"
+dspine2-generate = "dspine_mlx.qwen4.cli:main"
 
 [project.entry-points."sglang.srt.plugins"]
 dspine_mlx = "dspine_mlx.sglang.plugin:register"
