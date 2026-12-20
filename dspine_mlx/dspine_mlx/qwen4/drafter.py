@@ -491,7 +491,12 @@ class DSpine2Drafter:
 
         # QSP bridge
         self.core_ids = W("bridge.core_ids", mx.int32)
-        self.cluster_token_ids = W("bridge.cluster_token_ids", mx.int32)
+        # The checkpoint pads short clusters with -1. Clamp to a valid row once, as the reference
+        # gather kernel does, so no gather reads out of bounds; padded slots stay masked by
+        # cluster_is_novel.
+        self.cluster_token_ids = mx.clip(
+            W("bridge.cluster_token_ids", mx.int32), 0, cfg.vocab_size - 1
+        )
         self.cluster_is_novel = W("bridge.cluster_is_novel", mx.bool_)
         self.emb_core = self.embed.rows(self.core_ids)  # [Kc, H]
         self.lm_core = self.lm_head.rows(self.core_ids)  # [Kc, H]

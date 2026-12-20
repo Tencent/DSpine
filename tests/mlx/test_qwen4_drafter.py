@@ -1,6 +1,7 @@
-from tiny_qwen4 import V, draft_inputs, make_drafter
+import mlx.core as mx
+from tiny_qwen4 import CFG, V, checkpoint, draft_inputs, make_drafter, tables
 
-from dspine_mlx.qwen4.drafter import DSpine2Config
+from dspine_mlx.qwen4.drafter import DSpine2Config, DSpine2Drafter
 
 
 def test_draft_shape_and_determinism():
@@ -39,3 +40,18 @@ def test_config_reads_tencents_layout():
         (34, 38),
     )
     assert c.aux_capture_layers == (20, 24, 28, 32, 36)
+
+
+def test_padding_ids_in_cluster_table_are_safe():
+    """The released checkpoint pads short clusters with -1 (cluster_is_novel is False there)."""
+    w = checkpoint()
+    ids = w["bridge.cluster_token_ids"]
+    pad = mx.random.uniform(shape=ids.shape, key=mx.random.key(3)) < 0.25
+    w["bridge.cluster_token_ids"] = mx.where(pad, -1, ids)
+    w["bridge.cluster_is_novel"] = w["bridge.cluster_is_novel"] & ~pad
+    d = DSpine2Drafter(CFG, dict(w), *tables())
+    assert d.cluster_token_ids.min().item() >= 0
+    tokens = d.draft(draft_inputs()).tokens
+    assert len(tokens) == 7 and all(0 <= t < V for t in tokens)
+    w["bridge.cluster_token_ids"] = mx.maximum(w["bridge.cluster_token_ids"], 0)
+    assert tokens == DSpine2Drafter(CFG, dict(w), *tables()).draft(draft_inputs()).tokens
