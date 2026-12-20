@@ -7,6 +7,7 @@ inputs and outputs; no references to request or KV state outlive a call.
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 
@@ -81,13 +82,10 @@ class _Replay:
         for k, t in self.inputs.items():
             t.copy_(inputs[k])
 
-    def run(self, inputs):
+    def prepare(self, inputs):
         self.stage(inputs)
         self.accept_coins.uniform_(generator=inputs.get("rng"))
         self.bonus_coins.uniform_(generator=inputs.get("rng"))
-        self.graph.replay()
-        # Consumers can retain the results beyond the next replay.
-        return tuple(t.clone() for t in self.result)
 
 
 class ExactSampler:
@@ -95,23 +93,31 @@ class ExactSampler:
 
     def __init__(self):
         self.cache = {}
-        self.disabled = False
+        graph = getattr(torch.cuda, "CUDAGraph", None)
+        self.disabled = (
+            os.getenv("SGLANG_DSPINE2_SAMPLING_GRAPH", "1") != "1"
+            or not torch.version.cuda
+            or not callable(getattr(graph, "begin_capture_to_if_node", None))
+            or not callable(getattr(graph, "end_capture_to_conditional_node", None))
+        )
+
+    def _disable(self, exc):
+        self.disabled = True
+        self.cache.clear()
+        logger.warning("Disabling DSpine2 sampling graphs for this worker: %s", exc)
 
     def __call__(self, **args):
         x = args["target_logits"]
         bs, width = args["candidates"].shape
         if self.disabled or not (
             x.is_cuda
-            and torch.version.cuda
             and 1 <= bs <= 8
             and width == 8
             and x.shape == (8 * bs, 248320)
             and x.dtype in (torch.bfloat16, torch.float32)
             and args["cand_ids"].shape == (bs, 7, 1024)
             and 0 < args["max_req_top_k"] <= 64
-            and args["min_ps"] is not None
-            and hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node")
-            and hasattr(torch.cuda.CUDAGraph, "end_capture_to_conditional_node")
+            and args.get("min_ps") is not None
             and not torch.cuda.is_current_stream_capturing()
         ):
             return lossless_sparse_rejection_sample(**args)
@@ -128,13 +134,25 @@ class ExactSampler:
             try:
                 obj = _Replay(args)
             except RuntimeError as exc:
-                # Capture uses fixed coins. It is safe to fall back here, before
-                # the first draw, but never retry a failed replay.
-                self.disabled = True
-                logger.warning(
-                    "Disabling DSpine2 sampling graphs after capture failure: %s", exc
-                )
+                # Capture uses fixed coins and has not touched the generator.
+                self._disable(exc)
             if self.disabled:
                 return lossless_sparse_rejection_sample(**args)
             self.cache[key] = obj
-        return obj.run(args)
+        obj.prepare(args)
+        try:
+            obj.graph.replay()
+        except RuntimeError as exc:
+            # Some drivers only report unsupported nodes at launch. Do not
+            # retry unrelated execution errors or consume a second RNG pair.
+            if (
+                not isinstance(exc, NotImplementedError)
+                and "not supported" not in str(exc).lower()
+            ):
+                raise
+            self._disable(exc)
+            return lossless_sparse_rejection_sample(
+                **args, _coins=(obj.accept_coins, obj.bonus_coins)
+            )
+        # Consumers can retain the results beyond the next replay.
+        return tuple(t.clone() for t in obj.result)

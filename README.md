@@ -153,11 +153,15 @@ sglang serve \
   --trust-remote-code
 ```
 
-For Qwen4 DSpine2 on a single GPU, set `SGLANG_DSPINE2_SAMPLING_GRAPH=1`
-before starting the server to replay stochastic rejection sampling with CUDA
-Graphs. This opt-in path requires CUDA conditional nodes and draft graphs.
-It handles batches of 1–8 requests with temperature ≥ 0.0001 and top-k
-between 2 and 64 for every request. Other batches use the eager sampler.
+Qwen4 DSpine2 uses CUDA Graphs for stochastic rejection sampling by default
+on a single GPU with draft graphs and CUDA conditional nodes. Eligible batches
+have 1–8 requests, each with temperature ≥ 0.0001 and top-k between 2 and 64.
+Other batches use the eager sampler automatically.
+
+If capture fails or the runtime reports unsupported graph replay, the worker
+releases its sampling graph cache and uses eager sampling for subsequent calls.
+Set `SGLANG_DSPINE2_SAMPLING_GRAPH=0` before starting the server to disable
+sampling graphs without disabling draft or target graphs.
 
 The first call for each batch size captures a graph. Allow extra GPU memory
 for the cached buffers (about 1.6 GiB for all eight sizes in an H20 run).

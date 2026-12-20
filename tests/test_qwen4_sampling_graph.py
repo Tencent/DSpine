@@ -1,15 +1,19 @@
 """Check Qwen4 rejection graph replay against the eager sampler."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
 
 @pytest.fixture
-def sampler():
+def sampler(monkeypatch):
+    monkeypatch.delenv("SGLANG_DSPINE2_SAMPLING_GRAPH", raising=False)
     if not torch.cuda.is_available() or not torch.version.cuda:
         pytest.skip("CUDA required")
     if not all(
-        hasattr(torch.cuda.CUDAGraph, name)
+        callable(getattr(torch.cuda.CUDAGraph, name, None))
         for name in ("begin_capture_to_if_node", "end_capture_to_conditional_node")
     ):
         pytest.skip("CUDA graph conditional nodes required")
@@ -89,3 +93,97 @@ def test_unsupported_top_k_uses_eager_sampler(sampler):
     graph_rng = torch.Generator(device="cuda").manual_seed(123)
     _check(sampler, inputs, eager_rng, graph_rng)
     assert not sampler.cache
+    assert not sampler.disabled
+
+
+def test_missing_conditional_nodes_disable_graphs(monkeypatch):
+    from sglang_dspine.qwen4.sampling_graph import ExactSampler
+
+    monkeypatch.delenv("SGLANG_DSPINE2_SAMPLING_GRAPH", raising=False)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    assert ExactSampler().disabled
+
+
+@pytest.mark.parametrize(
+    "temperature, top_k, eligible",
+    [
+        (0.6, 20, True),
+        (1e-4, 64, True),
+        (0.0, 20, False),
+        (0.6, 1, False),
+        (0.6, 65, False),
+        (0.6, -1, False),
+        (0.6, None, False),
+        (None, 2, False),
+    ],
+)
+def test_sampling_batch_requires_every_row_to_be_supported(
+    temperature, top_k, eligible
+):
+    from sglang_dspine.qwen4.worker import _supports_sampling_batch
+
+    info = SimpleNamespace(is_all_greedy=False, temperatures=object(), top_ks=object())
+    first = SimpleNamespace(sampling_params=SimpleNamespace(temperature=0.6, top_k=20))
+    second = SimpleNamespace(
+        sampling_params=SimpleNamespace(temperature=temperature, top_k=top_k)
+    )
+    batch = SimpleNamespace(sampling_info=info, reqs=[first, second])
+    assert _supports_sampling_batch(batch, 2) is eligible
+    assert not _supports_sampling_batch(batch, 1)
+    batch.reqs = [first] * 9
+    assert not _supports_sampling_batch(batch, 9)
+
+
+@torch.inference_mode()
+def test_explicit_opt_out_uses_eager_sampler(sampler, monkeypatch):
+    from sglang_dspine.qwen4.sampling_graph import ExactSampler
+
+    assert not sampler.disabled
+    monkeypatch.setenv("SGLANG_DSPINE2_SAMPLING_GRAPH", "0")
+    off = ExactSampler()
+    assert off.disabled
+    _check(
+        off,
+        _inputs(1, torch.float32),
+        torch.Generator(device="cuda").manual_seed(12),
+        torch.Generator(device="cuda").manual_seed(12),
+    )
+    assert not off.cache
+
+
+@pytest.mark.parametrize("failure", ["capture", "unsupported_replay"])
+@torch.inference_mode()
+def test_graph_failure_falls_back_once_without_extra_draws(
+    sampler, monkeypatch, failure
+):
+    from sglang_dspine.qwen4 import sampling_graph
+
+    eager_rng = torch.Generator(device="cuda").manual_seed(17)
+    graph_rng = torch.Generator(device="cuda").manual_seed(17)
+    inputs = _inputs(1, torch.float32)
+    _check(sampler, inputs, eager_rng, graph_rng)
+    (cached,) = sampler.cache.values()
+    if failure == "capture":
+        fail = Mock(side_effect=torch.cuda.OutOfMemoryError("capture failed"))
+        monkeypatch.setattr(sampling_graph, "_Replay", fail)
+        inputs = _inputs(2, torch.float32)
+    else:
+        fail = Mock(side_effect=RuntimeError("CUDA error: operation not supported"))
+        monkeypatch.setattr(cached, "graph", SimpleNamespace(replay=fail))
+    _check(sampler, inputs, eager_rng, graph_rng)
+    assert sampler.disabled and not sampler.cache
+    _check(sampler, inputs, eager_rng, graph_rng)
+    fail.assert_called_once()
+
+
+@torch.inference_mode()
+def test_unrelated_replay_errors_propagate(sampler, monkeypatch):
+    inputs = _inputs(1, torch.float32)
+    rng = torch.Generator(device="cuda").manual_seed(91)
+    sampler(**inputs, rng=rng)
+    (cached,) = sampler.cache.values()
+    fail = Mock(side_effect=RuntimeError("illegal memory access"))
+    monkeypatch.setattr(cached, "graph", SimpleNamespace(replay=fail))
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        sampler(**inputs, rng=rng)
+    fail.assert_called_once()

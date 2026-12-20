@@ -14,7 +14,6 @@ from __future__ import annotations
 import inspect
 import itertools
 import logging
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -186,6 +185,30 @@ def _load_draft_checkpoint_weights(
         sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
         merged.update(sd)
     return merged
+
+
+def _supports_sampling_batch(batch: ScheduleBatch, bs: int) -> bool:
+    # These CPU parameters populate SamplingBatchInfo. Only skip the device
+    # greedy check if every row is known to use bounded stochastic sampling.
+    info = batch.sampling_info
+    reqs = getattr(batch, "reqs", None)
+    if not (
+        1 <= bs <= 8
+        and reqs is not None
+        and len(reqs) == bs
+        and not getattr(info, "is_all_greedy", True)
+        and getattr(info, "temperatures", None) is not None
+        and getattr(info, "top_ks", None) is not None
+    ):
+        return False
+    for req in reqs:
+        params = getattr(req, "sampling_params", None)
+        if not (
+            (getattr(params, "temperature", None) or 0.0) >= 1e-4
+            and 1 < (getattr(params, "top_k", None) or 0) <= 64
+        ):
+            return False
+    return True
 
 
 def _is_all_greedy(sampling_info) -> bool:
@@ -362,11 +385,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         # Lockstep deterministic RNG across all TP ranks so stochastic draft/verify stay identical
         self._rng = torch.Generator(device=self.device)
         self._rng.manual_seed(20260401)
-        self._exact_sampler = (
-            ExactSampler()
-            if os.getenv("SGLANG_DSPINE2_SAMPLING_GRAPH") == "1" and is_cuda()
-            else None
-        )
+        self._exact_sampler = ExactSampler() if is_cuda() else None
 
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
@@ -1475,33 +1494,23 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
         prefix_lens = batch.seq_lens
         sampling_info = batch.sampling_info
-        # These CPU values are the source for SamplingBatchInfo. Keep the
-        # original path for mixed batches, uncommon configurations and TP>1.
-        use_exact_graph = (
-            self._exact_sampler is not None
-            and self.draft_model._tp_size == 1
-            and 1 <= bs <= 8
-            and bool(self._draft_graphs)
-            and not getattr(sampling_info, "is_all_greedy", True)
-            and getattr(sampling_info, "temperatures", None) is not None
-            and getattr(sampling_info, "top_ks", None) is not None
-            and getattr(batch, "reqs", None) is not None
-            and len(batch.reqs) == bs
-            and all(
-                r.sampling_params.temperature >= 1e-4
-                and 1 < r.sampling_params.top_k <= 64
-                for r in batch.reqs
-            )
-        )
-        all_greedy = False if use_exact_graph else _is_all_greedy(sampling_info)
-        mode = "greedy" if all_greedy else "stochastic"
-
         bs_g = None
         if self._capture_bs_list:
             for cand_b in self._capture_bs_list:
                 if cand_b >= bs:
                     bs_g = cand_b
                     break
+
+        use_exact_graph = (
+            self._exact_sampler is not None
+            and not self._exact_sampler.disabled
+            and self.draft_model._tp_size == 1
+            and bs_g is not None
+            and (bs_g, "stochastic") in self._draft_graphs
+            and _supports_sampling_batch(batch, bs)
+        )
+        all_greedy = False if use_exact_graph else _is_all_greedy(sampling_info)
+        mode = "greedy" if all_greedy else "stochastic"
 
         run_bs = bs_g if bs_g is not None else bs
         if run_bs > bs:
