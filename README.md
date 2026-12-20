@@ -21,8 +21,10 @@ modeled during parallel drafting.
 
 ## News
 
+- **[2026-12]** 🎉 Our paper has been accepted to ICLR 2027.
 - **[2026-12]** Migrated to SGLang 1.0.0 and added Qwen4-35B-A3B DSpine2 inference.
-- **[2026-11]** DSpine is now supported in [vLLM](https://github.com/vllm-project/vllm/pull/67094).
+- **[2026-12]** DSpine is now natively supported in [SGLang](https://github.com/sgl-project/sglang/pull/47359).
+- **[2026-11]** DSpine is now natively supported in [vLLM](https://github.com/vllm-project/vllm/pull/67094).
 - **[2026-11]** Added support for Qwen3.8-27B inference.
 - **[2026-11]** 🍎 Added support for Apple Silicon inference via mlx-lm and SGLang-MLX.
 - **[2026-10]** 🚀 [Training code](https://github.com/sgl-project/SpecForge/pull/1038) released in SpecForge.
