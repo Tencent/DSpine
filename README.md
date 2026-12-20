@@ -153,6 +153,17 @@ sglang serve \
   --trust-remote-code
 ```
 
+For Qwen4 DSpine2 on a single GPU, set `SGLANG_DSPINE2_SAMPLING_GRAPH=1`
+before starting the server to replay stochastic rejection sampling with CUDA
+Graphs. This opt-in path requires CUDA conditional nodes and draft graphs.
+It handles batches of 1–8 requests with temperature ≥ 0.0001 and top-k
+between 2 and 64 for every request. Other batches use the eager sampler.
+
+The first call for each batch size captures a graph. Allow extra GPU memory
+for the cached buffers (about 1.6 GiB for all eight sizes in an H20 run).
+If the shortlist does not cover the target distribution, the graph runs the
+full-vocabulary fallback using the same random draws.
+
 ### vLLM
 
 Install [vLLM from main](https://github.com/vllm-project/vllm/blob/main/docs/getting_started/installation/gpu.cuda.inc.md#python-only-build), then serve Qwen3.8-27B with the DSpine draft:

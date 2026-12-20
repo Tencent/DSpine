@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import itertools
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -118,6 +119,7 @@ except ImportError:
 
 from sglang_dspine.models.qwen4_dspine2 import QSAKVPoolDesc, Qwen4DSpine2DraftModel
 from sglang_dspine.qwen4.config import Qwen4DSpine2Config
+from sglang_dspine.qwen4.sampling_graph import ExactSampler
 from sglang_dspine.qwen4.tail_and_commit import (
     _commit_extend_states_kernel,
     _commit_verify_states_kernel,
@@ -360,6 +362,11 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         # Lockstep deterministic RNG across all TP ranks so stochastic draft/verify stay identical
         self._rng = torch.Generator(device=self.device)
         self._rng.manual_seed(20260401)
+        self._exact_sampler = (
+            ExactSampler()
+            if os.getenv("SGLANG_DSPINE2_SAMPLING_GRAPH") == "1" and is_cuda()
+            else None
+        )
 
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
@@ -1468,7 +1475,25 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
         prefix_lens = batch.seq_lens
         sampling_info = batch.sampling_info
-        all_greedy = _is_all_greedy(sampling_info)
+        # These CPU values are the source for SamplingBatchInfo. Keep the
+        # original path for mixed batches, uncommon configurations and TP>1.
+        use_exact_graph = (
+            self._exact_sampler is not None
+            and self.draft_model._tp_size == 1
+            and 1 <= bs <= 8
+            and bool(self._draft_graphs)
+            and not getattr(sampling_info, "is_all_greedy", True)
+            and getattr(sampling_info, "temperatures", None) is not None
+            and getattr(sampling_info, "top_ks", None) is not None
+            and getattr(batch, "reqs", None) is not None
+            and len(batch.reqs) == bs
+            and all(
+                r.sampling_params.temperature >= 1e-4
+                and 1 < r.sampling_params.top_k <= 64
+                for r in batch.reqs
+            )
+        )
+        all_greedy = False if use_exact_graph else _is_all_greedy(sampling_info)
         mode = "greedy" if all_greedy else "stochastic"
 
         bs_g = None
@@ -1672,7 +1697,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 if (non_greedy_tks and all(k > 0 for k in non_greedy_tks))
                 else -1
             )
-            accept_len, bonus = lossless_sparse_rejection_sample(
+            sample = (
+                self._exact_sampler
+                if use_exact_graph
+                else lossless_sparse_rejection_sample
+            )
+            accept_len, bonus = sample(
                 candidates=draft_tokens,
                 target_logits=logits_output.next_token_logits,
                 cand_ids=cand_ids,

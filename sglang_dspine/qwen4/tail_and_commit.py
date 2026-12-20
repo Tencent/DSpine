@@ -1298,6 +1298,7 @@ def _filter_full_vocab_row_step(
     is_greedy: torch.Tensor,  # [bs] bool
     *,
     need_sort: bool,
+    always_mask: bool = False,
 ) -> torch.Tensor:
     """Exact SGLang-compatible `[bs, V]` filtered target distribution for rare >512-support rows (1/8th memory of 3D sort)."""
     bs, V = lg_step.shape
@@ -1327,7 +1328,7 @@ def _filter_full_vocab_row_step(
         p = p.masked_fill(rm_mp, 0.0)
         p = p / p.sum(dim=-1, keepdim=True).clamp_min(1.0e-20)
 
-    if bool(is_greedy.any()):
+    if always_mask or bool(is_greedy.any()):
         top1 = lg_step.argmax(dim=-1, keepdim=True)
         one_hot = torch.zeros_like(p).scatter_(1, top1, 1.0)
         p = torch.where(is_greedy.view(bs, 1), one_hot, p)
@@ -1349,6 +1350,9 @@ def lossless_sparse_rejection_sample(
     stage1_ids_buf: torch.Tensor,  # [max_rows, >= 972] int32 scratch
     min_ps: Optional[torch.Tensor] = None,  # [bs] fp32
     rng: Optional[torch.Generator] = None,
+    _coins: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    _graph: Optional[torch.cuda.CUDAGraph] = None,
+    _covered_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Zero-JIT, zero-CPU-sync-on-fallback, 100% lossless blockwise speculative rejection + residual sampler.
 
@@ -1476,21 +1480,29 @@ def lossless_sparse_rejection_sample(
             & (p_out < (p_raw[..., 0] * mp_2d * (1.0 - 1.0e-5)))
         )
         zero_tail_cov = (n_gt >= 1) & (p_out == 0.0)
-        all_covered = bool((gr_cov | tk_cov | tp_cov | mp_cov | zero_tail_cov).all())
+        covered = (gr_cov | tk_cov | tp_cov | mp_cov | zero_tail_cov).all()
+        if _covered_out is not None:
+            _covered_out.copy_(covered)
+        # During capture always record the shortlist computation. The device
+        # predicate below selects whether to overwrite its result.
+        use_shortlist = _graph is not None or bool(covered)
     else:
-        all_covered = False
+        use_shortlist = False
 
-    u_acc = torch.empty((bs, gamma), device=dev, dtype=torch.float32).uniform_(
-        generator=rng
-    )
-    u_bon = torch.empty((bs, 1), device=dev, dtype=torch.float32).uniform_(
-        generator=rng
-    )
+    if _coins is not None:
+        u_acc, u_bon = _coins
+    else:
+        u_acc = torch.empty((bs, gamma), device=dev, dtype=torch.float32).uniform_(
+            generator=rng
+        )
+        u_bon = torch.empty((bs, 1), device=dev, dtype=torch.float32).uniform_(
+            generator=rng
+        )
     y_prop = candidates[:, 1:]  # [bs, 7]
     c_ids64 = cand_ids.to(torch.int64)
     K_cand = c_ids64.shape[-1]
 
-    if all_covered:
+    if use_shortlist:
         ranks = torch.arange(K_t, device=dev, dtype=torch.int32).view(1, 1, K_t)
         tk_eff = torch.where(top_ks > 0, top_ks, K_t + 1).view(bs, 1, 1)
         cum_p = p_raw.cumsum(dim=-1)
@@ -1545,12 +1557,76 @@ def lossless_sparse_rejection_sample(
         res_norm = res_norm.gather(1, bon_id_order)
         chosen_col = _sample_categorical_from_cdf(res_norm, u_bon)
         bonus = ids_b.gather(1, chosen_col.unsqueeze(1)).squeeze(1)
+        if _graph is not None:
+            # A failed certificate invalidates the *whole batch*. Keep exactly
+            # the upstream full-vocabulary fallback and reuse both RNG tensors.
+            # The conditional body runs on device and overwrites both results.
+            _graph.begin_capture_to_if_node(~covered)
+            try:
+                full_len, full_bonus = _full_vocab(
+                    target_logits,
+                    candidates,
+                    temps,
+                    top_ks,
+                    top_ps,
+                    min_ps,
+                    is_greedy,
+                    lse_full,
+                    q_cand,
+                    c_ids64,
+                    y_prop,
+                    u_acc,
+                    u_bon,
+                    bounded=True,
+                )
+                accept_len.copy_(full_len)
+                bonus.copy_(full_bonus)
+            finally:
+                _graph.end_capture_to_conditional_node()
         return accept_len, bonus
 
+    return _full_vocab(
+        target_logits,
+        candidates,
+        temps,
+        top_ks,
+        top_ps,
+        min_ps,
+        is_greedy,
+        lse_full,
+        q_cand,
+        c_ids64,
+        y_prop,
+        u_acc,
+        u_bon,
+        bounded=False,
+    )
+
+
+def _full_vocab(
+    target_logits,
+    candidates,
+    temps,
+    top_ks,
+    top_ps,
+    min_ps,
+    is_greedy,
+    lse_full,
+    q_cand,
+    c_ids64,
+    y_prop,
+    u_acc,
+    u_bon,
+    *,
+    bounded,
+):
+    bs, B_ver = candidates.shape
+    V, gamma, K_cand = target_logits.shape[-1], B_ver - 1, c_ids64.shape[-1]
+    dev = candidates.device
     # Fast Path B: Pure untruncated full-vocab temperature sampling (no top_k, no top_p < 1, no min_p > 0)
     lg_3d = target_logits.view(bs, B_ver, V)
-    need_sort = bool(((top_ks > 0) | (top_ps < 0.999999)).any())
-    need_min_p = bool((min_ps > 0.0).any())
+    need_sort = bounded or bool(((top_ks > 0) | (top_ps < 0.999999)).any())
+    need_min_p = not bounded and bool((min_ps > 0.0).any())
 
     if not need_sort and not need_min_p:
         y_lg = lg_3d[:, :gamma, :].gather(-1, y_prop.unsqueeze(-1)).squeeze(-1).float()
@@ -1587,6 +1663,7 @@ def lossless_sparse_rejection_sample(
                 min_ps,
                 is_greedy,
                 need_sort=need_sort,
+                always_mask=bounded,
             )
             p_steps.append(p_s)
             if s < gamma:
