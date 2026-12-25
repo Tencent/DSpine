@@ -6,7 +6,7 @@ Integrates `Qwen4DSpine2DraftModel` with `Qwen4ExpForCausalLM` / `Qwen4ExpForCon
   - Full `TP = 1, 2, 4, 8, 16` Multi-GPU Tensor Parallelism support (sharded QSA & GDN heads,
     startup vocab gather, collective Draft CUDA Graph capture, and lockstep deterministic RNG).
   - RadixCache & Chunked-Prefill safe per-slot boundary isolation via zero-sync GPU commit kernels.
-  - Zero-JIT, zero-CPU-sync lossless greedy & mixed-batch `(temp, top_k, top_p, min_p)` verification.
+  - Greedy and mixed-batch verification with backend-specific sampling rules.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import itertools
 import logging
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -64,7 +65,6 @@ except ImportError:
 
 from sglang.srt.runtime_context import (
     get_exec,
-    get_model,
     get_parallel,
     get_schedule,
     get_spec,
@@ -89,7 +89,6 @@ except ImportError:
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.speculative.dflash_utils import apply_dflash_verify_logits_adjustments
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
-from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import GrammarTree, build_grammar_vocab_mask
 
 try:
@@ -117,7 +116,7 @@ except ImportError:
     from sglang.srt.utils import mambaish_config
 
 from sglang_dspine.models.qwen4_dspine2 import QSAKVPoolDesc, Qwen4DSpine2DraftModel
-from sglang_dspine.qwen4.config import Qwen4DSpine2Config
+from sglang_dspine.qwen4.config import Qwen4DSpine2Config, resolve_dspine2_snapshot
 from sglang_dspine.qwen4.sampling_graph import ExactSampler
 from sglang_dspine.qwen4.tail_and_commit import (
     _commit_extend_states_kernel,
@@ -128,6 +127,7 @@ from sglang_dspine.qwen4.tail_and_commit import (
     commit_dflash_block,
     lossless_sparse_rejection_sample,
 )
+from sglang_dspine.qwen4.verified_mask import VerifiedMask
 
 dflash_commit_block = _dflash_commit_block or commit_dflash_block
 
@@ -156,35 +156,12 @@ logger = logging.getLogger(__name__)
 
 
 def _load_draft_checkpoint_weights(
-    draft_path: str, device: torch.device, revision: Optional[str] = None
+    draft_path: str, device: torch.device
 ) -> Dict[str, torch.Tensor]:
-    from safetensors.torch import load_file
+    """Read an already-resolved local snapshot without silently merging aliases."""
+    from sglang_dspine.qwen4.config import load_dspine2_weights
 
-    local_dir = Path(str(draft_path))
-    if not local_dir.is_dir():
-        from huggingface_hub import snapshot_download
-
-        local_dir = Path(snapshot_download(str(draft_path), revision=revision))
-
-    st_files = sorted(local_dir.glob("*.safetensors"))
-    if st_files:
-        merged: Dict[str, torch.Tensor] = {}
-        dev_str = str(device)
-        for fpath in st_files:
-            merged.update(load_file(str(fpath), device=dev_str))
-        return merged
-
-    pt_files = sorted(local_dir.glob("*.bin")) + sorted(local_dir.glob("*.pt"))
-    if not pt_files:
-        raise FileNotFoundError(
-            f"No .safetensors or .bin/.pt weights found under {local_dir}"
-        )
-    merged = {}
-    for fpath in pt_files:
-        ck = torch.load(str(fpath), map_location=device, weights_only=True)
-        sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
-        merged.update(sd)
-    return merged
+    return load_dspine2_weights(Path(draft_path), device)
 
 
 def _supports_sampling_batch(batch: ScheduleBatch, bs: int) -> bool:
@@ -212,12 +189,9 @@ def _supports_sampling_batch(batch: ScheduleBatch, bs: int) -> bool:
 
 
 def _is_all_greedy(sampling_info) -> bool:
-    if sampling_info is None or bool(getattr(sampling_info, "is_all_greedy", False)):
-        return True
-    temps = getattr(sampling_info, "temperatures", None)
-    if temps is None:
-        return False
-    return bool((temps <= 1e-5).all().item())
+    # SGLang normalizes temperature < 1e-6 to top_k=1 before
+    # computing this host flag. Avoid a blocking read of GPU temperatures.
+    return sampling_info is None or sampling_info.is_all_greedy
 
 
 def _dequant_vocab_shard_if_needed(
@@ -302,9 +276,44 @@ def _resolve_full_vocab_weight(
     return gathered.reshape(tp_size * part_rows, H)[:vocab_size].contiguous()
 
 
-def _resolve_req_identity(req: Any) -> Any:
-    rid = getattr(req, "rid", None)
-    return rid if rid is not None else id(req)
+def _continue_slot(owners, slot, req):
+    """Only a live request object may extend the history of its own slot.
+
+    A request ID can be reused. A weak reference also avoids keeping completed
+    prompts and image tensors alive until the slot is assigned again.
+    """
+    previous = owners.pop(slot, None)
+    if req is None:
+        return False
+    try:
+        generation = getattr(req, "retraction_count", 0)
+        owners[slot] = (weakref.ref(req), generation)
+    except TypeError:
+        return False
+    return previous is not None and previous[0]() is req and previous[1] == generation
+
+
+def _sync_decision(group, decision):
+    if group is not None and decision is not None and decision.numel():
+        group.broadcast(decision, src=0)
+
+
+def _sync_accept_bonus(group, accepted, bonus):
+    if group is None:
+        return accepted, bonus
+    # Acceptance and bonus belong to the same decision. A fresh contiguous
+    # buffer also lets the scheduler retain its bonus after this call.
+    decision = torch.stack((accepted, bonus))
+    _sync_decision(group, decision)
+    return decision[0].to(accepted.dtype), decision[1].to(bonus.dtype)
+
+
+def _require_capacity(bs, capacity):
+    if bs > capacity:
+        raise RuntimeError(
+            f"Qwen4-DSpine2 batch {bs} exceeds the initialized capacity {capacity}. "
+            "Reinitialize the worker and recapture graphs before resizing."
+        )
 
 
 class Qwen4DSpine2Worker(BaseSpecWorker):
@@ -336,12 +345,19 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self.moe_ep_rank = moe_ep_rank
         self.nccl_port = nccl_port
         self.device = torch.device(target_worker.device)
-        try:
-            from sglang.srt.layers.dp_attention import get_dp_tp_group
-
-            self._tp_sync = SpecTpSync(get_dp_tp_group())
-        except TypeError:
-            self._tp_sync = SpecTpSync()
+        self._sampling_backend = get_exec().kernel.sampling_backend
+        self._deterministic_renorm = (
+            int(get_parallel().tp_size) > 1
+            or get_exec().deterministic.enable_deterministic_inference
+        )
+        if self._sampling_backend not in ("flashinfer", "pytorch"):
+            raise ValueError(
+                "Qwen4 DSpine2 requires native FlashInfer or PyTorch sampling."
+            )
+        # Every rank verifies the same proposals and commits rank zero's decision.
+        self._decision_group = (
+            get_parallel().tp_group if int(get_parallel().tp_size) > 1 else None
+        )
 
         spec_cfg = get_spec()
         draft_path = spec_cfg.speculative_draft_model_path
@@ -351,9 +367,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             )
 
         self._hosts_draft = int(get_parallel().pp_size) == 1
-        self.draft_hf_config = get_config(
-            draft_path, trust_remote_code=get_model().trust_remote_code
+        draft_path = str(
+            resolve_dspine2_snapshot(
+                draft_path, getattr(spec_cfg, "speculative_draft_model_revision", None)
+            )
         )
+        self.draft_hf_config = get_config(draft_path, trust_remote_code=False)
         self.cfg = Qwen4DSpine2Config.from_hf_config(self.draft_hf_config)
         self.block_size = int(
             spec_cfg.speculative_num_draft_tokens or self.cfg.block_size
@@ -395,7 +414,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._mamba_commit_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        self._slot_req_rid: Dict[int, Any] = {}
+        self._slot_owners: Dict[int, tuple[weakref.ReferenceType, int]] = {}
 
         self._draft_graphs: Dict[Tuple[int, str], torch.cuda.CUDAGraph] = {}
         self._capture_bs_list: List[int] = []
@@ -407,10 +426,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             self.draft_model = Qwen4DSpine2DraftModel(self.draft_hf_config).to(
                 self.device
             )
-            draft_rev = getattr(spec_cfg, "speculative_draft_model_revision", None)
-            draft_sd = _load_draft_checkpoint_weights(
-                draft_path, self.device, revision=draft_rev
-            )
+            draft_sd = _load_draft_checkpoint_weights(draft_path, self.device)
             self.draft_model.load_weights(draft_sd.items())
             del draft_sd
             self.draft_model.eval()
@@ -428,7 +444,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
     @property
     def preloaded_weights_bytes(self) -> int:
-        # Reserve ~1.45 GB for packed Draft weights + FP8 LM-Head + static workspace
+        # Existing pre-pool accounting. Later optional tables are budgeted at bind time.
         return int(1.45 * (1024**3)) if self._hosts_draft else 0
 
     @property
@@ -642,12 +658,26 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             if (decode_cfg.backend != Backend.DISABLED and decode_cfg.bs)
             else 32
         )
-        max_sched_bs = int(get_schedule().max_running_requests or 32)
+        requested = get_schedule().max_running_requests
+        actual = getattr(target_runner, "max_running_requests", None)
+        max_sched_bs = int(actual or requested or 32)
+        if (
+            requested
+            and actual
+            and int(actual) < int(requested)
+            and not parallel.attn_dp_enabled
+        ):
+            logger.warning(
+                "Qwen4-DSpine2 effective maximum is %d requests (requested %d). "
+                "Check the target state pool and per-request slot requirements.",
+                actual,
+                requested,
+            )
         self._max_bs = max(max_graph_bs, max_sched_bs, 32)
 
-        def _graph_safe_tp_all_reduce(x: torch.Tensor) -> torch.Tensor:
-            dist.all_reduce(x, op=dist.ReduceOp.SUM, group=tp_device_group)
-            return x
+        # Reuse the same communicator and device dispatch as the target.
+        # GroupCoordinator.all_reduce may return an out-of-place result.
+        self._draft_tp_group = tp_group_coord if tp_size > 1 else None
 
         self.draft_model.bind_target_vocab_and_pack(
             embed_w_full,
@@ -658,9 +688,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             tp_rank=tp_rank,
             tp_size=tp_size,
             tp_group=tp_device_group,
-            all_reduce_fn=(_graph_safe_tp_all_reduce if tp_size > 1 else None),
+            all_reduce_fn=(tp_group_coord.all_reduce if tp_size > 1 else None),
         )
         del head_w_full
+        from .parallel_tail import setup_tp_vocab
+
+        setup_tp_vocab(self.draft_model, self._draft_tp_group)
 
         # Resolve shared Target QSA KV pools & GDN Mamba state pools
         self._qsa_lids = tuple(self.cfg.qsa_target_layers)  # (23, 27, 31, 35, 39)
@@ -720,7 +753,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         )
 
         # Static capture buffers populated inside Target's `TARGET_VERIFY` CUDA Graph
-        max_ver_rows = max(self._max_bs + 4, 256) * self.block_size
+        max_ver_rows = (self._max_bs + 4) * self.block_size
         self._verify_cap_rows = max_ver_rows
         self._verify_final_hid = torch.zeros(
             (max_ver_rows, H), device=self.device, dtype=torch.bfloat16
@@ -730,6 +763,9 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             if self._use_hook_aux_capture
             else None
         )
+        # Graph replay reuses the storage without re-running Python hooks.
+        # Keep the number of rows written per layer on the device as well.
+        self._verify_gdn_rows = torch.zeros(2, device=self.device, dtype=torch.int32)
         self._verify_gdn_x = {
             34: torch.zeros(
                 (max_ver_rows, H), device=self.device, dtype=torch.bfloat16
@@ -782,7 +818,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             h = args[1]
             fb = args[3] if len(args) > 3 else None
             n = h.shape[0]
-            if _is_verify_call(fb) and n <= self._verify_cap_rows:
+            if _is_verify_call(fb):
+                _require_capacity(n, self._verify_cap_rows)
                 self._verify_final_hid[:n].copy_(h)
             else:
                 self._extend_final_hid = h
@@ -799,8 +836,10 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                     x_in = args[0][0] if isinstance(args[0], tuple) else args[0]
                     fb = args[1] if len(args) > 1 else None
                     n = x_in.shape[0]
-                    if _is_verify_call(fb) and n <= self._verify_cap_rows:
+                    if _is_verify_call(fb):
+                        _require_capacity(n, self._verify_cap_rows)
                         self._verify_gdn_x[layer_id][:n].copy_(x_in)
+                        self._verify_gdn_rows[0 if layer_id == 34 else 1].fill_(n)
                     else:
                         self._extend_gdn_x[layer_id] = x_in
 
@@ -814,9 +853,13 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             def _make_qsa_hook(s_idx: int, layer_id: int):
                 def _qsa_pre(mod, args, kwargs):
                     topk = kwargs.get("topk_indices", None)
-                    if topk is None:
-                        return
                     fb = args[3] if len(args) > 3 else None
+                    if topk is None:
+                        if _is_verify_call(fb):
+                            self._verify_qsa_idx[s_idx].fill_(-1)
+                        else:
+                            self._extend_qsa_idx.pop(layer_id, None)
+                        return
                     n, cols = topk.shape
                     if _is_verify_call(fb) and n <= self._verify_cap_rows:
                         c_lim = min(cols, 2056)
@@ -968,7 +1011,13 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         if req_to_mamba is None:
             req_to_mamba = req_pool.req_to_mamba_index
         safe_req = self._g_req_idx[:bs_g].clamp(min=0, max=self._max_reqs - 1).long()
-        raw_mslots = req_to_mamba.index_select(0, safe_req).to(torch.int32)
+        raw_mslots = req_to_mamba.index_select(0, safe_req)
+        # Match the target backend's mapping when the state allocator uses
+        # virtual slots. The standard allocator uses the identity mapping.
+        translate = getattr(self._linear_backend, "_translate_mamba_indices", None)
+        if translate is not None:
+            raw_mslots = translate(raw_mslots)
+        raw_mslots = raw_mslots.to(torch.int32)
         self._g_mamba_slots[:bs_g].copy_(
             torch.where(
                 self._g_req_idx[:bs_g] >= 0,
@@ -1036,10 +1085,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             cand_bs = [b for b in (1, 2, 4, 8, 12, 16, 24, 32) if b <= self._max_bs]
 
         max_cand = max(int(b) for b in cand_bs)
-        if max_cand > self._max_bs:
-            self._max_bs = max_cand
-            self._alloc_step_staging_buffers(self._max_bs)
-            self.draft_model.ensure_workspace(self._max_bs)
+        _require_capacity(max_cand, self._max_bs)
 
         self._capture_bs_list = sorted({int(b) for b in cand_bs if int(b) > 0})
         if not self._capture_bs_list:
@@ -1065,14 +1111,19 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self._graph_pool = torch.cuda.graph_pool_handle()
         s_cap = torch.cuda.Stream(device=self.device)
         s_cap.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(s_cap):
+        capture = (
+            self._draft_tp_group.graph_capture(stream=s_cap)
+            if self._draft_tp_group is not None
+            else torch.cuda.stream(s_cap)
+        )
+        with capture:
             for bs_g in self._capture_bs_list:
                 for mode in ("greedy", "stochastic"):
                     for _ in range(2):
                         self._run_staged_draft_step(bs_g, mode)
                     torch.cuda.synchronize(self.device)
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=self._graph_pool):
+                    with torch.cuda.graph(g, pool=self._graph_pool, stream=s_cap):
                         self._run_staged_draft_step(bs_g, mode)
                     self._draft_graphs[(bs_g, mode)] = g
         torch.cuda.current_stream(self.device).wait_stream(s_cap)
@@ -1087,6 +1138,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
     ) -> None:
         ext_lens = batch.extend_lens
         if not ext_lens:
+            self._clear_extend_taps()
             return
         bs = len(ext_lens)
         req_idx = batch.req_pool_indices[:bs].to(torch.int64)
@@ -1099,7 +1151,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             else [int(x) for x in req_idx.detach().cpu().tolist()]
         )
 
-        # Record per-request M-RoPE position delta (0 for pure text, !=0 for Qwen4-VL images)
+        # Record per-request M-RoPE position delta.
         deltas_cpu = []
         for req in batch.reqs[:bs]:
             mm = getattr(req, "multimodal_inputs", None)
@@ -1114,6 +1166,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         cum_ends = list(itertools.accumulate(ext_lens))
         valid_rows = [i for i, el in enumerate(ext_lens) if int(el) > 0]
         if not valid_rows:
+            self._clear_extend_taps()
             return
 
         # Track per-slot request ownership to isolate fresh RadixCache hits from stale evicted request data,
@@ -1121,12 +1174,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         is_cont_cpu: List[bool] = []
         for i in valid_rows:
             r_slot = slots_cpu[i]
-            cur_rid = (
-                _resolve_req_identity(batch.reqs[i]) if i < len(batch.reqs) else None
-            )
-            prev_rid = self._slot_req_rid.get(r_slot)
-            is_cont_cpu.append(cur_rid is not None and prev_rid == cur_rid)
-            self._slot_req_rid[r_slot] = cur_rid
+            current = batch.reqs[i] if i < len(batch.reqs) else None
+            is_cont_cpu.append(_continue_slot(self._slot_owners, r_slot, current))
 
         nv = len(valid_rows)
         v_req = req_idx[valid_rows]
@@ -1146,13 +1195,19 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         )
         g34 = self._extend_gdn_x.get(34)
         g38 = self._extend_gdn_x.get(38)
-        has_gdn = (g34 is not None) and (g38 is not None)
+        has_gdn = all(
+            tap is not None
+            and tap.ndim == 2
+            and tap.shape[0] >= cum_ends[-1]
+            and tap.shape[1] == self.cfg.hidden_size
+            for tap in (g34, g38)
+        )
 
         _commit_extend_states_kernel[(nv, 6)](
             self._extend_final_hid,
             aux_hid,
-            g34 if has_gdn else self._dummy_gdn_ext,
-            g38 if has_gdn else self._dummy_gdn_ext,
+            g34.contiguous() if has_gdn else self._dummy_gdn_ext,
+            g38.contiguous() if has_gdn else self._dummy_gdn_ext,
             v_req,
             v_end_rows,
             v_ext_lens,
@@ -1171,8 +1226,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         for s_idx, qlid in enumerate(self._qsa_lids):
             raw_idx = self._extend_qsa_idx.get(qlid)
             if raw_idx is None:
-                continue
-            k_raw = raw_idx.shape[1]
+                # No sparse tap for this layer. Use only this request's
+                # committed local window instead of stale physical KV slots.
+                raw_idx = self._verify_qsa_idx[s_idx]
+                k_raw = 0
+            else:
+                k_raw = raw_idx.shape[1]
             is_blk = k_raw == 512
             _normalize_qsa_phys_slots_kernel[(nv,)](
                 raw_idx,
@@ -1192,7 +1251,11 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 num_warps=4,
             )
 
+        self._clear_extend_taps()
+
+    def _clear_extend_taps(self):
         self._extend_final_hid = None
+        self._extend_aux_taps.clear()
         self._extend_gdn_x.clear()
         self._extend_qsa_idx.clear()
 
@@ -1220,6 +1283,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             self._req_bnd_val,
             B_VER=self.block_size,
             D=self.cfg.hidden_size,
+            gdn_rows_ptr=self._verify_gdn_rows,
             num_warps=8,
         )
 
@@ -1348,13 +1412,17 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         if getattr(sampling_info, "temperatures", None) is not None:
             t_src = sampling_info.temperatures.view(-1)[:bs]
             self._g_temps[:bs].copy_(t_src.to(torch.float32))
-            self._g_is_greedy[:bs].copy_(t_src <= 1e-5)
+            self._g_is_greedy[:bs].copy_(t_src < 1e-6)
         else:
             self._g_is_greedy[:bs].fill_(bool(sampling_info.is_all_greedy))
         if getattr(sampling_info, "top_ks", None) is not None:
             self._g_top_ks[:bs].copy_(
                 sampling_info.top_ks.view(-1)[:bs].to(torch.int32)
             )
+            # SGLang normalizes temperature=0 to temperature=1, top_k=1.
+            # Preserve the greedy row even when a neighbour is stochastic.
+            if sampling_info.is_any_greedy:
+                self._g_is_greedy[:bs].logical_or_(self._g_top_ks[:bs] == 1)
         if getattr(sampling_info, "top_ps", None) is not None:
             self._g_top_ps[:bs].copy_(
                 sampling_info.top_ps.view(-1)[:bs].to(torch.float32)
@@ -1394,6 +1462,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
         # --- Phase A: Prefill / Extend ---
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            self._clear_extend_taps()
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
@@ -1405,7 +1474,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 batch_output.logits_output,
                 batch_output.next_token_ids,
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+            _sync_decision(self._decision_group, next_token_ids)
             batch_output.new_seq_lens = batch.seq_lens
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1488,9 +1557,9 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             draft_input.bonus_tokens.record_stream(cur_stream)
 
         bs = len(batch.seq_lens)
-        if bs > self._g_req_idx.shape[0]:
-            self._alloc_step_staging_buffers(bs)
-            self.draft_model.ensure_workspace(bs)
+        # Replay uses captured addresses. Never replace the workspace behind
+        # existing graphs when a larger batch arrives.
+        _require_capacity(bs, self._g_req_idx.shape[0])
 
         prefix_lens = batch.seq_lens
         sampling_info = batch.sampling_info
@@ -1501,10 +1570,14 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                     bs_g = cand_b
                     break
 
+        sampling_backend = self._sampling_backend
+        mask_requested = (
+            getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
+        )
         use_exact_graph = (
             self._exact_sampler is not None
             and not self._exact_sampler.disabled
-            and self.draft_model._tp_size == 1
+            and not mask_requested
             and bs_g is not None
             and (bs_g, "stochastic") in self._draft_graphs
             and _supports_sampling_batch(batch, bs)
@@ -1530,6 +1603,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
 
         ws = self.draft_model._ws
         draft_next = ws.out_toks[:bs]  # [bs, 7] int64
+        _sync_decision(self._decision_group, draft_next)
 
         # --- Phase D: Prepare & Run Target Block Verification (`B = 8`) ---
         block_size = self.block_size
@@ -1617,6 +1691,9 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         if not get_parallel().attn_dp_enabled:
             verify_forward_batch.mark_forward_metadata_ready()
 
+        # Reset before both eager verification and replay. Only a hook that
+        # copies fresh activations can mark that layer's rows as present.
+        self._verify_gdn_rows.zero_()
         self._in_eager_verify = True
         try:
             target_out = self.target_worker.forward_batch_generation(
@@ -1688,6 +1765,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 grammar_mask.apply(logits_output.next_token_logits)
 
         # --- Phase E: Lossless Greedy / Zero-JIT Zero-Sync Stochastic Block Acceptance ---
+        verified_mask = None
         if not all_greedy and target_predict is None:
             K_cand = self._topk_cand
             cand_ids = ws.cand_ids_out.view(-1)[
@@ -1696,22 +1774,45 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             q_rows = ws.cand_probs_out.view(-1)[
                 : bs * self.cfg.num_proposals * K_cand
             ].view(bs, self.cfg.num_proposals, K_cand)
-            non_greedy_tks = [
-                int(getattr(r.sampling_params, "top_k", -1) or -1)
-                for r in batch.reqs[:bs]
-                if float(getattr(r.sampling_params, "temperature", 1.0) or 0.0) > 1e-5
-            ]
-            max_req_tk = (
-                max(non_greedy_tks)
-                if (non_greedy_tks and all(k > 0 for k in non_greedy_tks))
-                else -1
-            )
+            # SamplingBatchInfo is normalized and kept current across
+            # filter_batch and merge_batch. None denotes full support.
+            max_req_tk = sampling_info.max_top_k or -1
+            if (
+                not use_exact_graph
+                and any(
+                    1e-6 <= float(r.sampling_params.temperature) <= 1e-5
+                    for r in batch.reqs[:bs]
+                )
+                and sampling_backend != "pytorch"
+            ):
+                max_req_tk = -1
+            if mask_requested:
+                verified_mask = VerifiedMask(
+                    sampling_info, get_exec().features.sampling_mask_max_tokens
+                )
+                max_req_tk = -1
+            # In a mixed batch the native sampler applies its own top_k=1
+            # tie rule. A greedy draft proposal remains a valid point mass.
+            target_greedy = self._g_is_greedy[:bs]
+            if sampling_info.is_any_greedy:
+                target_greedy = self._g_temps[:bs] < 1e-6
             sample = (
                 self._exact_sampler
                 if use_exact_graph
                 else lossless_sparse_rejection_sample
             )
             accept_len, bonus = sample(
+                _joint=sampling_backend == "flashinfer",
+                _need_min_p=sampling_info.need_min_p_sampling,
+                _deterministic=self._deterministic_renorm,
+                _mask_capture=verified_mask,
+                _torch_backend=sampling_backend == "pytorch",
+                _torch_simple=sampling_backend == "pytorch"
+                and not (
+                    sampling_info.need_top_k_sampling
+                    or sampling_info.need_top_p_sampling
+                    or sampling_info.need_min_p_sampling
+                ),
                 candidates=draft_tokens,
                 target_logits=logits_output.next_token_logits,
                 cand_ids=cand_ids,
@@ -1720,14 +1821,15 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 top_ks=self._g_top_ks[:bs],
                 top_ps=self._g_top_ps[:bs],
                 min_ps=self._g_min_ps[:bs],
-                is_greedy=self._g_is_greedy[:bs],
+                is_greedy=target_greedy,
                 max_req_top_k=max_req_tk,
                 stage1_vals_buf=ws.stage1_vals,
                 stage1_ids_buf=ws.stage1_ids,
                 rng=self._rng,
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
+            accept_len, bonus = _sync_accept_bonus(
+                self._decision_group, accept_len, bonus
+            )
             self._ensure_accept_bonus_buffers(bs)
             slot = self._accept_bonus_buffer_slot
             self._accept_bonus_buffer_slot = (slot + 1) % 2
@@ -1747,7 +1849,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             if target_predict is None:
                 target_predict = torch.argmax(logits_output.next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, block_size)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            _sync_decision(self._decision_group, target_predict)
             self._ensure_accept_bonus_buffers(bs)
             slot = self._accept_bonus_buffer_slot
             self._accept_bonus_buffer_slot = (slot + 1) % 2
@@ -1795,14 +1897,21 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 chain_stride=block_size,
             )
 
-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
-            draft_input=draft_input,
-            draft_token_num=block_size,
-            bs=bs,
-        )
-        if sampling_mask_capture is not None:
+        if verified_mask is not None:
+            logits_output.sampling_mask_output = verified_mask.build_output(
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+                group=self._decision_group,
+            )
+        elif mask_requested:
+            # In a wholly greedy batch the native policy is a point mass.
+            sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+                sampling_info,
+                next_token_logits=logits_output.next_token_logits,
+                draft_input=draft_input,
+                draft_token_num=block_size,
+                bs=bs,
+            )
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
                 out_tokens=out_tokens, commit_lens=commit_lens
             )

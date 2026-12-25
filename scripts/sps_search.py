@@ -55,7 +55,7 @@ def split_tasks(prefixes, holdout=None):
     if not tune or not holdout:
         raise ValueError("Tuning and holdout must both be nonempty")
     return tune, holdout, {"task_disjoint": True, "input_ids_disjoint": True,
-        "tune_tasks": sorted(tune_keys), "holdout_tasks": sorted(holdout_keys),
+        "tune_task_count": len(tune_keys), "holdout_task_count": len(holdout_keys),
         "tune_rows": len(tune), "holdout_rows": len(holdout)}
 
 

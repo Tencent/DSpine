@@ -5,12 +5,47 @@ build/
 dist/
 .pytest_cache/
 .venv/
+.venv*/
 .DS_Store
 *.swp
 *.swo
+.idea/
+.vscode/
+
+# Credentials and local environment configuration
 .ssh/
-.venv*/
-checkpoints/
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*.local.json
+
+# SPS tuning inputs, outputs, and trial run logs
+prefixes.jsonl
+sps.json
+*.runs/
+
+# Calibration, anchor captures, and server/experiment logs
+*_anchors.pt
+*_anchors_raw.pt
+calib_collect_server.log
+*.log
+/logs/
+/tmp/
+/results/
+/outputs/
+*.bundle
+
+# Checkpoints, model weights, and HuggingFace/local caches
+/checkpoints/
+/models/
+/.cache/
+/hf_cache/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
 
 # Local-only MLX development files (not part of the release)
 /dspine_mlx/data/
@@ -20,8 +55,8 @@ checkpoints/
 /dspine_mlx/comparison_dflash.md
 /dspine_mlx/dspine_mlx/bench.py
 /dspine_mlx/dspine_mlx/sglang/bench_concurrency.py
+
+# Public CLI scripts whitelist
 /scripts/*
 !/scripts/tune_sps.py
 !/scripts/sps_search.py
-!/scripts/fit_calibration.py
-!/scripts/export_qwen4_dspine2_hf.py

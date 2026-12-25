@@ -1,13 +1,15 @@
 """Replay the Qwen4 rejection sampler for bounded top-k.
 
-Scope: TP1, standard stochastic rows, real batch sizes 1..8. A graph owns its
+Scope: rank-local computation, standard stochastic rows, real batch sizes 1..8. A graph owns its
 inputs and outputs; no references to request or KV state outlive a call.
 """
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
+from contextlib import contextmanager
 
 import torch
 
@@ -25,6 +27,29 @@ _FIELDS = (
     "is_greedy",
     "min_ps",
 )
+
+
+@contextmanager
+def _capture(graph, stream):
+    # A cyclic finalizer can reset an older CUDA graph in the middle of
+    # conditional capture. That invalidates the stream, including for eager
+    # fallback. Limit the GC pause to capture in the single scheduler thread.
+    was_enabled = gc.isenabled()
+    try:
+        if was_enabled:
+            gc.disable()
+        with torch.cuda.graph(graph, stream=stream):
+            yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _uses_min_p(inputs):
+    if not inputs.get("_joint", False):
+        return False
+    flag = inputs.get("_need_min_p")
+    return flag if flag is not None else bool((inputs["min_ps"] > 0).any())
 
 
 class _Replay:
@@ -50,16 +75,23 @@ class _Replay:
         vals = torch.empty(0, device=dev, dtype=torch.float32)
         ids = torch.empty(0, device=dev, dtype=torch.int32)
 
-        # All top_k in 1..64 give exactly the same K_t=64 in the original.
-        # The per-row values are read from the actual GPU input.
+        # Only the PyTorch path specializes on the batch maximum K.
+        use_torch = inputs.get("_torch_backend", False)
+        need_min_p = _uses_min_p(inputs)
+        deterministic = inputs.get("_deterministic", False)
+
         def call(graph):
             return lossless_sparse_rejection_sample(
                 **self.inputs,
                 stage1_vals_buf=vals,
                 stage1_ids_buf=ids,
-                max_req_top_k=64,
+                max_req_top_k=inputs["max_req_top_k"] if use_torch else 64,
+                _torch_backend=use_torch,
+                _need_min_p=need_min_p,
+                _deterministic=deterministic,
                 _coins=(self.accept_coins, self.bonus_coins),
                 _graph=graph,
+                _joint=inputs.get("_joint", False),
                 _covered_out=self.covered,
             )
 
@@ -68,8 +100,21 @@ class _Replay:
             # Warm up stable sort even if the input takes the certified path.
             dummy = self.inputs["target_logits"].view(bs, width, -1)[:, 0, :]
             dummy.sort(dim=-1, descending=True, stable=True)
+            if inputs.get("_joint", False):
+                from .joint_filter import dense_joint
+
+                dense_joint(
+                    dummy,
+                    self.inputs["temps"],
+                    self.inputs["top_ks"],
+                    self.inputs["top_ps"],
+                    self.inputs["min_ps"],
+                    self.inputs["is_greedy"],
+                    need_min_p=need_min_p,
+                    deterministic=deterministic,
+                )
             s.synchronize()
-            with torch.cuda.graph(self.graph, stream=s):
+            with _capture(self.graph, s):
                 self.result = call(self.graph)
         torch.cuda.current_stream(dev).wait_stream(s)
         logger.info(
@@ -118,11 +163,16 @@ class ExactSampler:
             and args["cand_ids"].shape == (bs, 7, 1024)
             and 0 < args["max_req_top_k"] <= 64
             and args.get("min_ps") is not None
+            and args.get("_mask_capture") is None
             and not torch.cuda.is_current_stream_capturing()
         ):
             return lossless_sparse_rejection_sample(**args)
         key = (
             x.device,
+            args.get("_joint", False),
+            _uses_min_p(args),
+            args.get("_deterministic", False),
+            args["max_req_top_k"] if args.get("_torch_backend", False) else None,
             torch.cuda.current_stream(x.device).cuda_stream,
             tuple((args[k].shape, args[k].dtype) for k in _FIELDS),
         )
@@ -134,7 +184,17 @@ class ExactSampler:
             try:
                 obj = _Replay(args)
             except RuntimeError as exc:
-                # Capture uses fixed coins and has not touched the generator.
+                # Retry only recoverable capture failures. A device fault
+                # cannot safely be hidden by another launch on this stream.
+                if torch.cuda.is_current_stream_capturing():
+                    raise
+                if not isinstance(
+                    exc, (torch.cuda.OutOfMemoryError, NotImplementedError)
+                ) and not any(
+                    marker in str(exc).lower()
+                    for marker in ("not supported", "out of memory")
+                ):
+                    raise
                 self._disable(exc)
             if self.disabled:
                 return lossless_sparse_rejection_sample(**args)

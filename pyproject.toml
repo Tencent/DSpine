@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-dspine"
-version = "0.3.0"
+version = "0.3.0+exact.2"
 description = "DSpine speculative decoding for SGLang, as an SGLang plugin"
 readme = "README.md"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ dependencies = ["sglang==1.0.0", "torch==2.14.1", "flashinfer-python==0.7.4", "n
 
 [project.optional-dependencies]
 test = ["pytest", "scipy"]
+fused = ["cuda-bindings"]
 
 [project.entry-points."sglang.srt.plugins"]
 dspine = "sglang_dspine.plugin:register"
@@ -23,6 +24,7 @@ dspine = "sglang_dspine.plugin:register"
 include = ["sglang_dspine*"]
 
 [tool.setuptools.package-data]
+"sglang_dspine.qwen4" = ["verify_row.cu"]
 "sglang_dspine.verification" = ["calibration.json"]
 
 [tool.pytest.ini_options]

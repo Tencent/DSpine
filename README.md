@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="asset/dspine2.pdf"><img src="https://img.shields.io/badge/%F0%9F%93%84%20Technical%20Report-DSpine2-b31b1b.svg" alt="DSpine2 Technical Report"></a>
   <a href="https://arxiv.org/abs/2609.36173"><img src="https://img.shields.io/badge/arXiv-2609.36173-b31b1b.svg" alt="arXiv"></a>
   <a href="https://dspine-project.github.io"><img src="https://img.shields.io/badge/Project-Page-blue" alt="Project Page"></a>
   <a href="https://huggingface.co/collections/tencent/dspine"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Collection-yellow" alt="Hugging Face Collection"></a>
@@ -16,13 +17,14 @@ predicted feature of each position to the next, allowing token dependencies to b
 modeled during parallel drafting.
 
 <p align="center">
-  <img src="asset/overview.png" alt="DSpine overview" width="90%">
+  <img src="asset/overview.png" alt="DSpine2 Architecture" width="95%">
 </p>
 
 ## News
 
+- **[2026-12]** 📄 Released the [DSpine2 Technical Report](asset/dspine2.pdf) and draft weights for [Qwen4-35B-A3B](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) and [DeepSeek-V4.1-Flash](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-DSpine2-b8).
 - **[2026-12]** 🎉 Our paper has been accepted to ICLR 2027.
-- **[2026-12]** Migrated to SGLang 1.0.0 and added Qwen4-35B-A3B DSpine2 inference.
+- **[2026-12]** Migrated to SGLang 1.0.0 and added GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Qwen4-35B-A3B DSpine2 inference.
 - **[2026-12]** DSpine is now natively supported in [SGLang](https://github.com/sgl-project/sglang/pull/47359).
 - **[2026-11]** DSpine is now natively supported in [vLLM](https://github.com/vllm-project/vllm/pull/67094).
 - **[2026-11]** Added support for Qwen3.8-27B inference.
@@ -38,7 +40,9 @@ modeled during parallel drafting.
 | --- | --- |
 | `Qwen3-8B` | [tencent/Qwen3-8B-DSpine-b16](https://huggingface.co/tencent/Qwen3-8B-DSpine-b16) |
 | `Qwen3.8-27B` | [tencent/Qwen3.8-27B-DSpine-b16](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16) |
-| `Qwen4-35B-A3B` | [tencent/Qwen4-35B-A3B-DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) |
+| `Qwen4-35B-A3B` | [tencent/Qwen4-35B-A3B-DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) |
+| `DeepSeek-V4.1-Flash` | [tencent/DeepSeek-V4.1-Flash-DSpine2-b8](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-DSpine2-b8) |
+| `GLM-5.3-Flash` | [tencent/GLM-5.3-Flash-DSpine2](https://huggingface.co/tencent/GLM-5.3-Flash-DSpine2-b8) |
 
 ## Results
 
@@ -71,8 +75,6 @@ We evaluate Qwen3.8-27B on [WorkBuddy Bench](https://github.com/Tencent/workbudd
 
 ### SGLang
 
-The SGLang plugin uses SGLang 1.0.0 and requires Python 3.11+ and CUDA.
-
 ```bash
 git clone https://github.com/tencent/dspine.git
 cd dspine
@@ -100,15 +102,6 @@ sglang serve \
 
 #### Qwen3.8-27B
 
-The implementation uses [DSpark](https://github.com/deepseek-ai/DeepSpec)-based
-dynamic verification and [ReplaySSM](https://github.com/Johnny-Liou/ReplaySSM).
-
-The draft model supports FlashAttention 4 (`--speculative-draft-attention-backend fa4`) and
-served block sizes from `2` to `16` via `--speculative-num-draft-tokens` (default `16`).
-
-Run [SPS tuning](docs/sps_tuning.md) with your serving settings to tune dynamic verification.
-Add `--speculative-dspark-sps-table-path sps.json` to the command below to load the result.
-
 ```bash
 sglang serve \
   --model-path /path/to/Qwen3.8-27B \
@@ -135,18 +128,55 @@ sglang serve \
   --trust-remote-code
 ```
 
-Use `--tp-size N` for tensor parallelism and
-`--speculative-draft-attention-backend triton` for Triton draft attention.
-
 #### Qwen4-35B-A3B
 
 ```bash
 sglang serve \
   --model-path /path/to/Qwen4-35B-A3B-FP8 \
-  --speculative-algorithm DSPINE \
+  --speculative-algorithm DSPINE2 \
   --speculative-draft-model-path tencent/Qwen4-35B-A3B-DSpine2 \
+  --speculative-draft-model-quantization unquant \
   --speculative-num-draft-tokens 8 \
   --tp-size 1 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --max-mamba-cache-size 160 \
+  --mem-fraction-static 0.88 \
+  --context-length 8192 \
+  --max-total-tokens 32768 \
+  --chunked-prefill-size 4096 \
+  --disable-prefill-cuda-graph \
+  --no-ple-offload-embedding \
+  --max-running-requests 32 \
+  --cuda-graph-max-bs-decode 32 \
+  --trust-remote-code
+```
+
+#### DeepSeek-V4.1-Flash
+
+```bash
+sglang serve \
+  --model-path /path/to/DeepSeek-V4.1-Flash \
+  --speculative-algorithm DSPINE \
+  --speculative-draft-model-path tencent/DeepSeek-V4.1-Flash-DSpine2-b8 \
+  --speculative-num-draft-tokens 9 \
+  --tp-size 8 \
+  --ep-size 8 \
+  --mem-fraction-static 0.85 \
+  --context-length 131072 \
+  --max-running-requests 32 \
+  --cuda-graph-max-bs-decode 32 \
+  --trust-remote-code
+```
+
+#### GLM-5.3-Flash
+
+```bash
+sglang serve \
+  --model-path zai-org/GLM-5.3-Flash \
+  --speculative-algorithm DSPINE \
+  --speculative-draft-model-path tencent/GLM-5.3-Flash-DSpine2 \
+  --speculative-num-draft-tokens 8 \
+  --tp-size 8 \
   --mamba-radix-cache-strategy extra_buffer \
   --mem-fraction-static 0.85 \
   --context-length 131072 \
@@ -155,24 +185,7 @@ sglang serve \
   --trust-remote-code
 ```
 
-Qwen4 DSpine2 uses CUDA Graphs for stochastic rejection sampling by default
-on a single GPU with draft graphs and CUDA conditional nodes. Eligible batches
-have 1–8 requests, each with temperature ≥ 0.0001 and top-k between 2 and 64.
-Other batches use the eager sampler automatically.
-
-If capture fails or the runtime reports unsupported graph replay, the worker
-releases its sampling graph cache and uses eager sampling for subsequent calls.
-Set `SGLANG_DSPINE2_SAMPLING_GRAPH=0` before starting the server to disable
-sampling graphs without disabling draft or target graphs.
-
-The first call for each batch size captures a graph. Allow extra GPU memory
-for the cached buffers (about 1.6 GiB for all eight sizes).
-If the shortlist does not cover the target distribution, the graph runs the
-full-vocabulary fallback using the same random draws.
-
 ### vLLM
-
-Install [vLLM from main](https://github.com/vllm-project/vllm/blob/main/docs/getting_started/installation/gpu.cuda.inc.md#python-only-build), then serve Qwen3.8-27B with the DSpine draft:
 
 ```bash
 vllm serve Qwen/Qwen3.8-27B \
@@ -183,11 +196,6 @@ vllm serve Qwen/Qwen3.8-27B \
     "num_speculative_tokens": 15
   }'
 ```
-
-Set `num_speculative_tokens` to the draft block size minus one.
-For probabilistic draft sampling, add `"draft_sample_method": "probabilistic"`;
-for adaptive verification, add `"enable_adaptive_verification": true` to the speculative config.
-See the [vLLM DSpine guide](https://github.com/vllm-project/vllm/blob/main/docs/features/speculative_decoding/README.md#dspine).
 
 ## Apple Silicon (MLX)
 
@@ -204,7 +212,9 @@ and [DSpine online training example](https://github.com/sgl-project/SpecForge/pu
 - [x] Training code for DSpine
 - [x] Qwen3.8-27B inference
 - [x] [Qwen3.8-27B draft weight release](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)
-- [x] Qwen4-35B-A3B DSpine2 inference on SGLang 1.0.0
+- [x] [Qwen4-35B-A3B DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) inference on SGLang 1.0.0
+- [x] [DeepSeek-V4.1-Flash DSpine2](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-DSpine2-b8) (`MXFP4 + FP8`) inference on SGLang 1.0.0
+- [x] GLM-5.3-Flash DSpine2 inference on SGLang 1.0.0
 
 ## Acknowledgements
 
@@ -215,6 +225,13 @@ for their open-source work.
 ## Citation
 
 ```bibtex
+@article{zhang2026dspine2,
+  title   = {DSpine2: Scaling Speculative Decoding with Hybrid Linear-Sparse Context and Layer-Wise Propagation},
+  author  = {Zhang, Haohui and Chen, Keyu and Ke, Bo and Shi, Yuchen and He, Jianfeng and Feng, Dahu and Wen, Wei and Yin, Di and Jiang, Bo and Qiao, Ruizhi and others},
+  journal = {Technical Report},
+  year    = {2026}
+}
+
 @article{zhang2026dspine,
   title   = {Draft in Parallel, Condition Through Depth: Adjacent Causal Injection for Speculative Decoding},
   author  = {Zhang, Haohui and Chen, Keyu and Sun, Haocheng and Gu, Weibo and Qiao, Ruizhi and Sun, Xing and Jiang, Bo},

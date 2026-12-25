@@ -1,4 +1,4 @@
-"""Shared helpers for the hand-written MSL experiment kernels."""
+"""Shared helpers for the hand-written Metal Shading Language (MSL) kernels."""
 
 from __future__ import annotations
 

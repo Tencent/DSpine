@@ -1,3 +1,4 @@
-include scripts/tune_sps.py scripts/sps_search.py scripts/fit_calibration.py scripts/export_qwen4_dspine2_hf.py
+include scripts/tune_sps.py scripts/sps_search.py
 include docs/sps_tuning.md
 recursive-include tests *.py
+include sglang_dspine/qwen4/verify_row.cu

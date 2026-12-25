@@ -1,11 +1,13 @@
-"""Qwen4-DSpine2 (`CLSM + QSP-Bridge + CausalTailCorrector`) Speculative Draft Model for SGLang.
+"""Qwen4-DSpine2 (`Static-Gated CLSM + Pre-MLP Top-16 Spine + Single-E Tail`) Draft Model for SGLang.
 
-Self-contained draft model (`EntryClass = [Qwen4DSpine2DraftModel]`) supporting:
-  - `TP = 1, 2, 4, 8, 16` head-sharded QSA & GDN with single fused per-layer `all_reduce`,
+Self-contained draft model (`EntryClass = [Qwen4DSpine2DraftModel]`) implementing the
+3-pillar `Qwen4-DSpine2` architecture with CUDA-Graph kernel fusion:
+  - `TP = 1, 2, 4, 8, 16` head-sharded QSA & GDN with single fused `[N_rows, 2*H]` `all_reduce`,
   - `SM80/SM86` BF16 fallback (zero `float8_e4m3fn` tensor allocation when `use_fp8=False`),
-  - `SM89`, `SM90`, and `SM100/SM120` FP8 execution,
+  - `SM89`, `SM90`, and `SM100/SM120` W8A8 FP8 execution with producer-fused quantization,
   - `NHD` & `HND` Target KV pools across `BF16`, scaled `FP8`, `FP4-E4M3`, `NVFP4`, and `FP4-MX`,
-  - Compact flat Split-K (`1..32`) workspace + direct FP8 `lm_head` tail reads (saving ~1.2 GB VRAM).
+  - Pre-folded Static CLSM Gate + Pre-MLP 2-Hop L2-Resident `Core-8192` Top-16 Sharp Soft-Token Spine
+    + Pre-Normalized Single-Vocab `E` Causal-Prefix Tail + Direct FP8 `lm_head` rescore.
 """
 
 from __future__ import annotations
@@ -19,22 +21,26 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import triton
+from sglang.srt.batch_invariant_ops import (
+    is_batch_invariant_mode_enabled,
+    matmul_persistent,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
+from sglang_dspine.qwen4 import parallel_tail as pt
 from sglang_dspine.qwen4.config import Qwen4DSpine2Config
 from sglang_dspine.qwen4.kernels import (
     FP8LinearWeight,
     _aux5_rmsnorm_kernel,
-    _clsm_gate_apply_add_kernel,
     _dflash_conv2_finish_add_rmsnorm_kernel,
-    _dflash_conv2_prep_steer_quant_fp8_kernel,
-    _entry_dual_eh_norm_kernel,
+    _dflash_conv2_prep_quant_fp8_kernel,
+    _entry_dual_eh_norm_fp8_kernel,
     _gdn_conv4_silu_l2norm_prep_kernel,
     _gdn_state_wy7_gated_norm_kernel,
     _qsa_combine_blk7_sink_gate_kernel,
     _qsa_qkv_exact_prep_kernel,
     _qsa_splitk_indirect_flash_kernel,
-    _qsp_spine7_fused_kernel,
+    _qsp_spine7_minimal_fp8_kernel,
     _rmsnorm_bf16_and_fp8_kernel,
     _slot_init_assemble_with_ctx0_kernel,
     _swiglu_bf16_or_fp8_kernel,
@@ -46,16 +52,25 @@ from sglang_dspine.qwen4.tail_and_commit import (
     _add_and_rmsnorm_fp8_kernel,
     _cand_topk_topp_sample_kernel,
     _gather_dot_2d_fp8_or_bf16_kernel,
-    _pfx7_kv_store_and_attn_kernel,
-    _qsp_core_dyn_softmax_kernel,
+    _pfx7_kv_store_attn_fp8_kernel,
+    _qsp_core8k_tile_top16_kernel,
     _qsp_rms_writeback_ctx_rmsnorm_kernel,
+    _qsp_top16_gather_emb_and_norm_fp8_kernel,
     _reduce_tile_argmax_kernel,
-    _tail_innov_finish_cat_fp8_kernel,
-    _tail_innov_prep_kernel,
-    _tail_noinnov_norm_cat_fp8_kernel,
-    _weighted_gather_acc_2d_kernel,
-    triton_fast_vocab_topk,
+    _tail_single_e_prep_fp8_kernel,
 )
+
+
+def _residual_addmm(
+    residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Add a row-specific residual without using it as a 1-D linear bias."""
+    if not is_batch_invariant_mode_enabled():
+        return torch.addmm(residual, x, weight)
+    # SGLang's batch-invariant addmm only supports a vector bias. Keep the
+    # accumulator in FP32 through the residual add, then round once.
+    product = matmul_persistent(x, weight, out_dtype=torch.float32)
+    return product.add_(residual).to(residual.dtype)
 
 
 @dataclass
@@ -145,10 +160,10 @@ class DSpine2GraphWorkspace:
         local_kv_heads: int = 2,
         local_v_heads: int = 32,
         tp_size: int = 1,
-        clsm_gate_rank: int = 128,
     ):
         B = cfg.num_proposals  # 7
         H = cfg.hidden_size  # 2048
+        D_FF = cfg.dense_intermediate_size
         K_sel = cfg.k_sel
         K_cand_cap = max(2048, int(cfg.pass1_topk_cand))
         max_rows = max_bs * B
@@ -156,12 +171,25 @@ class DSpine2GraphWorkspace:
         g_per_kv = local_q_heads // local_kv_heads
         m_grp = B * g_per_kv
 
+        n_tiles_core = triton.cdiv(int(cfg.qsp_core_k), 512)
+        top_m = max(1, int(cfg.qsp_top_m))
+        qsp_cand_cap = n_tiles_core * top_m
+
         self.max_bs = max_bs
         self.use_fp8 = use_fp8
         self.k_cand = int(cfg.pass1_topk_cand)
+        self.n_tiles_core = n_tiles_core
+        self.top_m = top_m
+        self.qsp_cand_cap = qsp_cand_cap
+        self.qsp_pad_cand = triton.next_power_of_2(max(16, qsp_cand_cap))
         self.dummy_u8 = torch.zeros((16,), device=device, dtype=torch.uint8)
         self.dummy_bf16 = torch.zeros((16,), device=device, dtype=torch.bfloat16)
         self.dummy_f32 = torch.zeros((16,), device=device, dtype=torch.float32)
+
+        max_grp = max(1, max(D_FF, 6 * H) // 128)
+        n_grp_h = max(1, H // 128)
+        n_grp_2h = max(1, (2 * H) // 128)
+        n_grp_tail_ff = max(1, cfg.tail_intermediate_size // 128)
 
         # Entry scratch
         self.aux_norm_cat = torch.empty(
@@ -169,9 +197,19 @@ class DSpine2GraphWorkspace:
         )
         self.mtp_cat = torch.empty((max_bs, 2 * H), device=device, dtype=torch.bfloat16)
         self.si_cat = torch.empty((max_bs, 2 * H), device=device, dtype=torch.bfloat16)
+        self.mtp_sc = torch.empty(
+            (max_bs * n_grp_2h,), device=device, dtype=torch.float32
+        )
+        self.si_sc = torch.empty(
+            (max_bs * n_grp_2h,), device=device, dtype=torch.float32
+        )
         self.anc_rms = torch.empty((max_bs,), device=device, dtype=torch.float32)
-        self.ctx5_norm = torch.empty(
-            (5 * max_bs, H), device=device, dtype=torch.bfloat16
+        self.ctx5_norm = (
+            torch.empty(
+                (cfg.num_hidden_layers * max_bs, H), device=device, dtype=torch.bfloat16
+            )
+            if cfg.use_per_layer_ctx_inject
+            else self.dummy_bf16
         )
         self.h_buf = torch.empty((max_bs, B, H), device=device, dtype=torch.bfloat16)
         self.hn_buf = torch.empty((max_bs, B, H), device=device, dtype=torch.bfloat16)
@@ -179,39 +217,72 @@ class DSpine2GraphWorkspace:
 
         # Shared FP8 activation + scale scratch (never allocate float8_e4m3fn on SM80/SM86!)
         if use_fp8:
-            self.xq_fp8 = torch.empty(
-                (max_rows, 6144), device=device, dtype=torch.float8_e4m3fn
+            self.mtp_cat_fp8 = torch.empty(
+                (max_bs, 2 * H), device=device, dtype=torch.float8_e4m3fn
             )
-            self.xkv_fp8 = torch.empty(
-                (max_rows, H), device=device, dtype=torch.float8_e4m3fn
+            self.si_cat_fp8 = torch.empty(
+                (max_bs, 2 * H), device=device, dtype=torch.float8_e4m3fn
+            )
+            self.xq_fp8 = torch.empty(
+                (max_rows, max(D_FF, H)), device=device, dtype=torch.float8_e4m3fn
+            )
+            self.qsp_snd_fp8 = torch.empty(
+                (max_snd, H), device=device, dtype=torch.float8_e4m3fn
+            )
+            self.qsp_u_fp8 = torch.empty(
+                (max_rows, cfg.qsp_spine_dim),
+                device=device,
+                dtype=torch.float8_e4m3fn,
             )
             self.scratch_fp8 = torch.empty(
-                (max_rows, 12288), device=device, dtype=torch.float8_e4m3fn
+                (max_rows, 6 * H), device=device, dtype=torch.float8_e4m3fn
             )
             self.tail_cat_fp8 = torch.empty(
-                (max_bs, 3 * H), device=device, dtype=torch.float8_e4m3fn
+                (max_bs, 2 * H), device=device, dtype=torch.float8_e4m3fn
             )
             self.tail_swiglu_fp8 = torch.empty(
                 (max_bs, cfg.tail_intermediate_size),
                 device=device,
                 dtype=torch.float8_e4m3fn,
             )
-            self.tail_mn_fp8 = torch.empty(
-                (max_bs, H), device=device, dtype=torch.float8_e4m3fn
+            self.tail_mn_fp8 = (
+                torch.empty((max_bs, H), device=device, dtype=torch.float8_e4m3fn)
+                if cfg.tail_use_self_attn
+                else self.dummy_bf16
+            )
+            self.tail_ao_fp8 = (
+                torch.empty((max_bs, H), device=device, dtype=torch.float8_e4m3fn)
+                if cfg.tail_use_self_attn
+                else self.dummy_bf16
             )
         else:
+            self.mtp_cat_fp8 = self.dummy_bf16
+            self.si_cat_fp8 = self.dummy_bf16
             self.xq_fp8 = self.dummy_bf16
-            self.xkv_fp8 = self.dummy_bf16
+            self.qsp_snd_fp8 = self.dummy_bf16
+            self.qsp_u_fp8 = self.dummy_bf16
             self.scratch_fp8 = None
             self.tail_cat_fp8 = self.dummy_bf16
             self.tail_swiglu_fp8 = self.dummy_bf16
             self.tail_mn_fp8 = self.dummy_bf16
+            self.tail_ao_fp8 = self.dummy_bf16
 
-        self.xq_sc = torch.empty((max_rows, 1), device=device, dtype=torch.float32)
-        self.xkv_sc = torch.empty((max_rows, 1), device=device, dtype=torch.float32)
-        self.scratch_sc = torch.empty((max_rows, 1), device=device, dtype=torch.float32)
+        self.xq_sc = torch.empty(
+            (max_rows * max_grp,), device=device, dtype=torch.float32
+        )
+        self.qsp_snd_sc = torch.empty(
+            (max_snd * n_grp_h,), device=device, dtype=torch.float32
+        )
+        self.qsp_u_sc = torch.empty(
+            (max_rows * max(1, cfg.qsp_spine_dim // 128),),
+            device=device,
+            dtype=torch.float32,
+        )
+        self.scratch_sc = torch.empty(
+            (max_rows * max_grp,), device=device, dtype=torch.float32
+        )
 
-        # QSA scratch (compact flat `o_part` saves ~220 MB while unlocking SPLIT_K up to 32!)
+        # QSA scratch
         split_rows = max_qsa_split_rows(max_bs, num_sms, local_kv_heads)
         self.q_grp = torch.empty(
             (max_bs, local_kv_heads, m_grp, 256), device=device, dtype=torch.bfloat16
@@ -231,13 +302,10 @@ class DSpine2GraphWorkspace:
         self.ao_heads = torch.empty(
             (max_bs, B, local_q_heads * 256), device=device, dtype=torch.bfloat16
         )
-        self.mlp_act_bf = torch.empty(
-            (max_rows, cfg.dense_intermediate_size),
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        self.qsa_stats = torch.empty(
-            (max_bs, B, 2 * local_q_heads), device=device, dtype=torch.float32
+        self.mlp_act_bf = (
+            torch.empty((max_rows, D_FF), device=device, dtype=torch.bfloat16)
+            if not use_fp8
+            else self.dummy_bf16
         )
 
         # GDN scratch
@@ -260,79 +328,105 @@ class DSpine2GraphWorkspace:
             (max_rows, local_v_heads * 128), device=device, dtype=torch.bfloat16
         )
 
-        # TP all-reduce scratch (`[N_rows, 2048 + 2048 + clsm_gate_rank]` fp32 = 3.8 MB at bs=32)
+        # TP all-reduce scratch (`[N_rows, 2 * H]` fp32 — no `s_down` stats slice!)
         self.tp_comm_f32 = (
-            torch.empty(
-                (max_rows, 2 * H + clsm_gate_rank), device=device, dtype=torch.float32
-            )
+            torch.empty((max_rows, 2 * H), device=device, dtype=torch.float32)
             if tp_size > 1
             else None
         )
 
-        # QSP scratch
-        K_dyn = cfg.qsp_top_clusters * cfg.qsp_cluster_cap
+        # Pre-MLP Top-16 Minimal Spine scratch
         self.qsp_hq_n = torch.empty((max_snd, H), device=device, dtype=torch.bfloat16)
         self.qsp_vact = torch.empty(
             (max_snd, cfg.qsp_translator_rank), device=device, dtype=torch.bfloat16
         )
-        self.qsp_logits_dyn = torch.empty(
-            (max_snd, max(K_dyn, 16)), device=device, dtype=torch.float32
+        self.qsp_top_vals = torch.empty(
+            (max_snd, qsp_cand_cap), device=device, dtype=torch.float32
         )
-        self.qsp_p_core = torch.empty(
-            (max_snd, cfg.qsp_core_k), device=device, dtype=torch.bfloat16
+        self.qsp_top_ids = torch.empty(
+            (max_snd, qsp_cand_cap), device=device, dtype=torch.int32
         )
-        self.qsp_p_dyn = torch.empty(
-            (max_snd, max(K_dyn, 16)), device=device, dtype=torch.bfloat16
+        self.qsp_en7 = (
+            torch.empty((max_bs, B, H), device=device, dtype=torch.bfloat16)
+            if not use_fp8
+            else self.dummy_bf16
         )
-        self.qsp_en7 = torch.empty((max_bs, B, H), device=device, dtype=torch.bfloat16)
-        self.qsp_hn7 = torch.empty((max_bs, B, H), device=device, dtype=torch.bfloat16)
-        self.qsp_u = torch.empty(
-            (max_bs, B, cfg.qsp_spine_dim), device=device, dtype=torch.float32
+        self.qsp_hn7 = (
+            torch.empty((max_bs, B, H), device=device, dtype=torch.bfloat16)
+            if not use_fp8
+            else self.dummy_bf16
         )
-        self.qsp_umod = torch.empty(
-            (max_bs, B, cfg.qsp_spine_dim), device=device, dtype=torch.bfloat16
-        )
-        self.qsp_steer_in = torch.empty(
-            (max_bs, B, cfg.qsp_spine_dim * 2), device=device, dtype=torch.bfloat16
+        self.qsp_u_bf = (
+            torch.empty(
+                (max_rows, cfg.qsp_spine_dim), device=device, dtype=torch.bfloat16
+            )
+            if not use_fp8
+            else self.dummy_bf16
         )
 
-        # Pass-1 Fast Top-K & Tail Corrector scratch
+        # Pass-1 Fast Top-K & Pre-Normalized Single-Vocab `E` Tail Corrector scratch
         self.stage1_vals = torch.empty(
             (max_rows, 2928), device=device, dtype=torch.float32
         )
         self.stage1_ids = torch.empty(
             (max_rows, 2928), device=device, dtype=torch.int32
         )
-        self.tail_cat_bf16 = torch.empty(
-            (max_bs, 3 * H), device=device, dtype=torch.bfloat16
+        self.tail_hn_pre = torch.empty(
+            (max_bs, B, H), device=device, dtype=torch.bfloat16
         )
-        self.tail_cat_sc = torch.empty((max_bs, 1), device=device, dtype=torch.float32)
-        self.tail_ew_max = torch.empty((max_bs,), device=device, dtype=torch.float32)
-        self.tail_innov = torch.empty(
-            (max_bs, H + cfg.qsp_spine_dim), device=device, dtype=torch.bfloat16
+        self.tail_hn_amax = torch.empty((max_bs, B), device=device, dtype=torch.float32)
+        self.tail_cat_bf16 = (
+            torch.empty((max_bs, 2 * H), device=device, dtype=torch.bfloat16)
+            if not use_fp8
+            else self.dummy_bf16
         )
-        self.tail_swiglu_bf16 = torch.empty(
-            (max_bs, cfg.tail_intermediate_size), device=device, dtype=torch.bfloat16
+        self.tail_cat_sc = torch.empty(
+            (max_bs * n_grp_2h,), device=device, dtype=torch.float32
+        )
+        self.tail_swiglu_bf16 = (
+            torch.empty(
+                (max_bs, cfg.tail_intermediate_size),
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            if not use_fp8
+            else self.dummy_bf16
         )
         self.tail_swiglu_sc = torch.empty(
-            (max_bs, 1), device=device, dtype=torch.float32
+            (max_bs * n_grp_tail_ff,), device=device, dtype=torch.float32
         )
-        self.tail_m = torch.empty((max_bs, H), device=device, dtype=torch.bfloat16)
-        self.tail_mn_bf16 = torch.empty(
-            (max_bs, H), device=device, dtype=torch.bfloat16
-        )
-        self.tail_mn_sc = torch.empty((max_bs, 1), device=device, dtype=torch.float32)
-        self.tail_ao = torch.empty((max_bs, H), device=device, dtype=torch.bfloat16)
-        self.tail_k = torch.empty(
-            (max_bs, cfg.tail_num_heads, B, H // cfg.tail_num_heads),
-            device=device,
-            dtype=torch.float32,
-        )
-        self.tail_v = torch.empty(
-            (max_bs, cfg.tail_num_heads, B, H // cfg.tail_num_heads),
-            device=device,
-            dtype=torch.float32,
-        )
+        if cfg.tail_use_self_attn:
+            self.tail_m = torch.empty((max_bs, H), device=device, dtype=torch.bfloat16)
+            self.tail_mn_bf16 = (
+                torch.empty((max_bs, H), device=device, dtype=torch.bfloat16)
+                if not use_fp8
+                else self.dummy_bf16
+            )
+            self.tail_mn_sc = torch.empty(
+                (max_bs * n_grp_h,), device=device, dtype=torch.float32
+            )
+            self.tail_ao_bf16 = (
+                torch.empty((max_bs, H), device=device, dtype=torch.bfloat16)
+                if not use_fp8
+                else self.dummy_bf16
+            )
+            self.tail_ao_sc = torch.empty(
+                (max_bs * n_grp_h,), device=device, dtype=torch.float32
+            )
+            self.tail_k = torch.empty(
+                (max_bs, B, H), device=device, dtype=torch.float32
+            )
+            self.tail_v = torch.empty(
+                (max_bs, B, H), device=device, dtype=torch.float32
+            )
+        else:
+            self.tail_m = self.dummy_bf16
+            self.tail_mn_bf16 = self.dummy_bf16
+            self.tail_mn_sc = self.dummy_f32
+            self.tail_ao_bf16 = self.dummy_bf16
+            self.tail_ao_sc = self.dummy_f32
+            self.tail_k = self.dummy_f32
+            self.tail_v = self.dummy_f32
 
         n_tiles = (K_cand_cap + 15) // 16
         self.cand_scores = torch.empty(
@@ -370,12 +464,17 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self._tp_size: int = 1
         self._tp_group: Any = None
         self._all_reduce_fn: Any = None
-        self._clsm_gate_rank: int = 128
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
         loaded = set()
         for name, tensor in weights:
             clean = name[len("model.") :] if name.startswith("model.") else name
+            if self._packed:
+                raise RuntimeError(
+                    "Reloading a packed DSpine2 worker requires a restart"
+                )
+            if clean in self._raw_state:
+                raise ValueError(f"Duplicate draft parameter {clean!r}")
             self._raw_state[clean] = tensor.detach()
             loaded.add(name)
         return loaded
@@ -386,17 +485,22 @@ class Qwen4DSpine2DraftModel(nn.Module):
         model_dir: str | Path,
         *,
         device: torch.device | str = "cuda:0",
+        revision: str | None = None,
     ) -> Qwen4DSpine2DraftModel:
         import json
         from types import SimpleNamespace
 
-        from safetensors.torch import load_file
+        from sglang_dspine.qwen4.config import (
+            load_dspine2_weights,
+            resolve_dspine2_snapshot,
+        )
 
-        mdir = Path(model_dir)
+        mdir = resolve_dspine2_snapshot(str(model_dir), revision)
         cfg_dict = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
         hf_cfg = SimpleNamespace(**cfg_dict)
         model = cls(hf_cfg)
-        sd = load_file(str(mdir / "model.safetensors"), device=str(device))
+        sd = load_dspine2_weights(mdir, device)
+        model.cfg.validate_weights(sd)
         model.load_weights(sd.items())
         return model.to(device)
 
@@ -422,7 +526,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         tp_group: Any = None,
         all_reduce_fn: Any = None,
     ) -> None:
-        """Pack projections, shard QSA/GDN across TP, pre-fold norms/scales, and quantize to FP8."""
+        """Pack projections, shard QSA/GDN across TP, pre-fold static scales/norms, and quantize to FP8."""
         if (
             self._packed
             and self._ws is not None
@@ -431,8 +535,20 @@ class Qwen4DSpine2DraftModel(nn.Module):
             and self._tp_rank == tp_rank
         ):
             return
+        if self._packed:
+            raise RuntimeError("Rebinding packed draft weights requires a fresh worker")
         dev = device or embed_weight.device
         cfg = self.cfg
+        cfg.validate_weights(self._raw_state)
+        for name, tensor in (("embedding", embed_weight), ("lm_head", lm_head_weight)):
+            if (
+                tensor.ndim != 2
+                or tensor.shape[0] < cfg.vocab_size
+                or tensor.shape[1] != cfg.hidden_size
+            ):
+                raise ValueError(
+                    f"Target {name} has incompatible shape {tuple(tensor.shape)}"
+                )
         if cfg.qsa_num_heads % tp_size != 0 or 32 % tp_size != 0 or 16 % tp_size != 0:
             raise ValueError(
                 f"Qwen4-DSpine2 requires tp_size dividing 16 QSA heads and 16/32 GDN heads, got tp_size={tp_size}."
@@ -478,17 +594,28 @@ class Qwen4DSpine2DraftModel(nn.Module):
             self._num_sms = 78
             self._qsa_num_stages = 1
 
-        self.embed_w = embed_weight.detach().to(device=dev, dtype=torch.bfloat16)
-        head_bf16_tmp = lm_head_weight.detach().to(device=dev, dtype=torch.bfloat16)
+        self.embed_w = (
+            embed_weight[: cfg.vocab_size]
+            .detach()
+            .to(device=dev, dtype=torch.bfloat16)
+            .contiguous()
+        )
+        head_bf16_tmp = (
+            lm_head_weight[: cfg.vocab_size]
+            .detach()
+            .to(device=dev, dtype=torch.bfloat16)
+            .contiguous()
+        )
 
         self.core_ids = sd["bridge.core_ids"].long().contiguous()
         lm_core_bf = head_bf16_tmp.index_select(0, self.core_ids).contiguous()
 
-        # Single 485 MB FP8 tensor serves Pass-1 GEMM, QSP gather, AND Tail anchor/rescore!
-        self.lm_head_pack = FP8LinearWeight.from_bf16(head_bf16_tmp, use_fp8=do_fp8)
+        # Single 485 MB rowwise FP8 tensor serves Pass-1 GEMM (`129 us`) AND Tail rescore!
+        self.lm_head_pack = FP8LinearWeight.from_bf16(
+            head_bf16_tmp, use_fp8=do_fp8, allow_block128=False
+        )
         self.use_fp8 = bool(self.lm_head_pack.use_fp8)
         do_fp8 = self.use_fp8
-        # Drop duplicate ~970 MB BF16 `lm_head` tensor whenever FP8 packing is active!
         self.lm_head_bf16: Optional[torch.Tensor] = (
             None if self.use_fp8 else head_bf16_tmp
         )
@@ -505,7 +632,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.aux_down = FP8LinearWeight.from_bf16(
             sd["aux_fusion.down.weight"], use_fp8=do_fp8
         )
-        self.aux_up_w = sd["aux_fusion.up.weight"].to(torch.bfloat16).contiguous()
+        self.aux_up_w_t = sd["aux_fusion.up.weight"].to(torch.bfloat16).t().contiguous()
 
         self.mtp_ew = sd["mtp_slot0.enorm.weight"].to(torch.bfloat16).contiguous()
         self.mtp_hw = sd["mtp_slot0.hnorm.weight"].to(torch.bfloat16).contiguous()
@@ -525,24 +652,34 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.si_up = sd["slot_init.up"].to(torch.bfloat16).contiguous()
         self.si_embed = sd["slot_init.slot_embed"].to(torch.bfloat16).contiguous()
 
-        self.ctx_proj = FP8LinearWeight.from_bf16(
-            sd["context_proj.weight"], use_fp8=do_fp8
-        )
-        self.ctx_norm_w = sd["context_norm.weight"].to(torch.bfloat16).contiguous()
-        probs_5x6 = (
-            F.softmax(sd["layer_fusion_weights"].float(), dim=-1)
-            .to(torch.bfloat16)
-            .contiguous()
-        )
-        self.probs_5x6_t = probs_5x6.t().contiguous()
-        w_ci_list = []
-        for li in range(cfg.num_hidden_layers):
-            w_ci = (
-                sd[f"layers.{li}.ctx_inject_proj.weight"].float()
-                * sd[f"layers.{li}.ctx_inject_gate"].float()[:, None]
+        if cfg.use_per_layer_ctx_inject:
+            self.ctx_proj: Optional[FP8LinearWeight] = FP8LinearWeight.from_bf16(
+                sd["context_proj.weight"], use_fp8=do_fp8
             )
-            w_ci_list.append(w_ci.to(torch.bfloat16).t().contiguous())
-        self.w_ctx_inject_5_t = torch.stack(w_ci_list, dim=0).contiguous()
+            self.ctx_norm_w: Optional[torch.Tensor] = (
+                sd["context_norm.weight"].to(torch.bfloat16).contiguous()
+            )
+            probs_5x6 = (
+                F.softmax(sd["layer_fusion_weights"].float(), dim=-1)
+                .to(torch.bfloat16)
+                .contiguous()
+            )
+            self.probs_5x6_t: Optional[torch.Tensor] = probs_5x6.t().contiguous()
+            w_ci_list = []
+            for li in range(cfg.num_hidden_layers):
+                w_ci = (
+                    sd[f"layers.{li}.ctx_inject_proj.weight"].float()
+                    * sd[f"layers.{li}.ctx_inject_gate"].float()[:, None]
+                )
+                w_ci_list.append(w_ci.to(torch.bfloat16).t().contiguous())
+            self.w_ctx_inject_5_t: Optional[torch.Tensor] = torch.stack(
+                w_ci_list, dim=0
+            ).contiguous()
+        else:
+            self.ctx_proj = None
+            self.ctx_norm_w = None
+            self.probs_5x6_t = None
+            self.w_ctx_inject_5_t = None
 
         inv_freq = 1.0 / (
             cfg.rope_theta
@@ -553,8 +690,11 @@ class Qwen4DSpine2DraftModel(nn.Module):
         )
         self.rope_inv_freq = inv_freq.contiguous()
 
-        # 2. Pack 5 Decoder Layers (`QSA` + `CLSM GDN` + `DenseSwiGLU`) with exact TP head slicing
+        # 2. Pack 5 Decoder Layers (`QSA` + Pre-Folded Static-Gated `CLSM GDN` + `DenseSwiGLU`)
         self.layers_pack: List[dict] = []
+        gdn_bnd_cat_map: Dict[int, List[torch.Tensor]] = {}
+        gdn_bnd_col_cursor: Dict[int, int] = {}
+
         for li in range(cfg.num_hidden_layers):
             p = f"layers.{li}"
             wq_full = sd[f"{p}.qsa_reader.q_proj.weight"]
@@ -565,7 +705,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
             wk = wk_full[kv_h0 * 256 : kv_h1 * 256, :].contiguous()
             wv = wv_full[kv_h0 * 256 : kv_h1 * 256, :].contiguous()
             w_qkv = torch.cat((wq, wk, wv), dim=0).contiguous()
-            w_kv = torch.cat((wk, wv), dim=0).contiguous()
             o_proj_tp = sd[f"{p}.qsa_reader.o_proj.weight"][
                 :, q_h0 * 256 : q_h1 * 256
             ].contiguous()
@@ -594,31 +733,40 @@ class Qwen4DSpine2DraftModel(nn.Module):
             ):
                 gp = f"{p}.gdn_reader"
                 cp = f"{p}.clsm_gate"
+                gl_int = int(g_lid)
                 gq_tp = sd[f"{gp}.q_proj.weight"][hk0 * 128 : hk1 * 128, :].contiguous()
                 gz_tp = sd[f"{gp}.in_proj_z.weight"][
                     hv0 * 128 : hv1 * 128, :
                 ].contiguous()
-                gout_tp = sd[f"{gp}.out_proj.weight"][
-                    :, hv0 * 128 : hv1 * 128
-                ].contiguous()
+                base_sc = sd[f"{cp}.base_scale"].float()
+                gout_tp = sd[f"{gp}.out_proj.weight"][:, hv0 * 128 : hv1 * 128]
+                # Pre-fold Static CLSM Gate `base_scale [2048]` directly into `out_proj` rows!
+                gout_tp_scaled = (
+                    (gout_tp.float() * base_sc[:, None]).to(torch.bfloat16).contiguous()
+                )
                 conv_q_tp = (
                     sd[f"{gp}.conv_q_weight"][hk0 * 128 : hk1 * 128, :]
                     .to(torch.bfloat16)
                     .contiguous()
                 )
+
+                bnd_off = gdn_bnd_col_cursor.get(gl_int, 0)
                 if g_mode == "readonly":
                     w_qz = torch.cat((gq_tp, gz_tp), dim=0).contiguous()
+                    gdn_bnd_cat_map.setdefault(gl_int, []).append(gq_tp)
+                    gdn_bnd_col_cursor[gl_int] = bnd_off + gq_tp.shape[0]
                     gdn_d = {
                         "mode": "readonly",
-                        "target_lid": int(g_lid),
+                        "target_lid": gl_int,
+                        "bnd_col_off": bnd_off,
                         "w_qz": FP8LinearWeight.from_bf16(w_qz, use_fp8=do_fp8),
-                        "w_q": FP8LinearWeight.from_bf16(gq_tp, use_fp8=do_fp8),
-                        "w_z": FP8LinearWeight.from_bf16(gz_tp, use_fp8=do_fp8),
                         "conv_w": conv_q_tp,
                         "norm_w": sd[f"{gp}.norm.weight"]
                         .to(torch.bfloat16)
                         .contiguous(),
-                        "out_proj": FP8LinearWeight.from_bf16(gout_tp, use_fp8=do_fp8),
+                        "out_proj": FP8LinearWeight.from_bf16(
+                            gout_tp_scaled, use_fp8=do_fp8
+                        ),
                         "dummy_f32": torch.zeros(
                             (self._local_v_heads,), device=dev, dtype=torch.float32
                         ),
@@ -630,10 +778,25 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     gkv_tp = torch.cat((gk_tp, gv_tp), dim=0).contiguous()
                     ga_tp = sd[f"{gp}.in_proj_a.weight"][hv0:hv1, :].contiguous()
                     gb_tp = sd[f"{gp}.in_proj_b.weight"][hv0:hv1, :].contiguous()
-                    w_kvzab = torch.cat(
-                        (gkv_tp, gz_tp, ga_tp, gb_tp), dim=0
-                    ).contiguous()
+                    # Pad `ab` rows to a multiple of 128 so `[128, 128]` blockwise FP8 remains active at TP=1..16!
+                    ab_rows = 2 * self._local_v_heads
+                    ab_pad = ((ab_rows + 127) // 128) * 128 - ab_rows
+                    if ab_pad > 0:
+                        pad_z = torch.zeros(
+                            (ab_pad, cfg.hidden_size),
+                            device=dev,
+                            dtype=gq_tp.dtype,
+                        )
+                        w_qkvzab = torch.cat(
+                            (gq_tp, gkv_tp, gz_tp, ga_tp, gb_tp, pad_z), dim=0
+                        ).contiguous()
+                    else:
+                        w_qkvzab = torch.cat(
+                            (gq_tp, gkv_tp, gz_tp, ga_tp, gb_tp), dim=0
+                        ).contiguous()
                     w_qkv_bnd = torch.cat((gq_tp, gkv_tp), dim=0).contiguous()
+                    gdn_bnd_cat_map.setdefault(gl_int, []).append(w_qkv_bnd)
+                    gdn_bnd_col_cursor[gl_int] = bnd_off + w_qkv_bnd.shape[0]
 
                     ckv_full = sd[f"{gp}.conv_kv_weight"]
                     conv_qkv = torch.cat(
@@ -646,39 +809,36 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     )
                     gdn_d = {
                         "mode": "inblock_wy",
-                        "target_lid": int(g_lid),
-                        "w_q": FP8LinearWeight.from_bf16(gq_tp, use_fp8=do_fp8),
-                        "w_kvzab": FP8LinearWeight.from_bf16(w_kvzab, use_fp8=do_fp8),
-                        "w_qkv_bnd": FP8LinearWeight.from_bf16(
-                            w_qkv_bnd, use_fp8=do_fp8
-                        ),
+                        "target_lid": gl_int,
+                        "bnd_col_off": bnd_off,
+                        "qkvzab_cols": w_qkvzab.shape[0],
+                        "w_qkvzab": FP8LinearWeight.from_bf16(w_qkvzab, use_fp8=do_fp8),
                         "conv_w": conv_qkv.to(torch.bfloat16).contiguous(),
                         "dt_bias": sd[f"{gp}.dt_bias"].float()[hv0:hv1].contiguous(),
                         "A_log": sd[f"{gp}.A_log"].float()[hv0:hv1].contiguous(),
                         "norm_w": sd[f"{gp}.norm.weight"]
                         .to(torch.bfloat16)
                         .contiguous(),
-                        "out_proj": FP8LinearWeight.from_bf16(gout_tp, use_fp8=do_fp8),
+                        "out_proj": FP8LinearWeight.from_bf16(
+                            gout_tp_scaled, use_fp8=do_fp8
+                        ),
                     }
-                s_down_full = sd[f"{cp}.s_down.weight"].float()
-                s_down_tp = torch.cat(
-                    (
-                        s_down_full[:, q_h0:q_h1],
-                        s_down_full[
-                            :, cfg.qsa_num_heads + q_h0 : cfg.qsa_num_heads + q_h1
-                        ],
-                    ),
-                    dim=1,
-                ).contiguous()
-                gdn_d["gate_base_scale"] = sd[f"{cp}.base_scale"].float().contiguous()
-                gdn_d["gate_h_down_w"] = (
-                    sd[f"{cp}.h_down.weight"].to(torch.bfloat16).contiguous()
-                )
-                gdn_d["gate_s_down_w"] = s_down_tp
-                gdn_d["gate_s_down_b"] = sd[f"{cp}.s_down.bias"].float().contiguous()
-                gdn_d["gate_up_w"] = (
-                    sd[f"{cp}.gate_up.weight"].to(torch.bfloat16).contiguous()
-                )
+
+            oadapt_down = (
+                sd[f"{p}.qsa_reader.o_adapt_down.weight"]
+                .to(torch.bfloat16)
+                .contiguous()
+                if cfg.qsa_use_qo_adapter
+                else None
+            )
+            oadapt_up_t = (
+                sd[f"{p}.qsa_reader.o_adapt_up.weight"]
+                .to(torch.bfloat16)
+                .t()
+                .contiguous()
+                if cfg.qsa_use_qo_adapter
+                else None
+            )
 
             self.layers_pack.append(
                 {
@@ -702,19 +862,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     .to(torch.bfloat16)
                     .contiguous(),
                     "qsa_w_qkv": FP8LinearWeight.from_bf16(w_qkv, use_fp8=do_fp8),
-                    "qsa_w_q": FP8LinearWeight.from_bf16(wq, use_fp8=do_fp8),
-                    "qsa_w_kv": FP8LinearWeight.from_bf16(w_kv, use_fp8=do_fp8),
                     "qsa_o_proj": FP8LinearWeight.from_bf16(o_proj_tp, use_fp8=do_fp8),
                     "qsa_q_norm_1p": q_norm_1p,
                     "qsa_k_norm_1p": k_norm_1p,
                     "qsa_q_scale_1p": q_scale_1p,
                     "qsa_sink": qsa_sink_tp,
-                    "qsa_oadapt_down": sd[f"{p}.qsa_reader.o_adapt_down.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "qsa_oadapt_up": sd[f"{p}.qsa_reader.o_adapt_up.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
+                    "qsa_oadapt_down": oadapt_down,
+                    "qsa_oadapt_up_t": oadapt_up_t,
                     "gdn": gdn_d,
                     "mlp_w_gu": FP8LinearWeight.from_bf16(w_gu, use_fp8=do_fp8),
                     "mlp_down": FP8LinearWeight.from_bf16(
@@ -723,16 +877,15 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 }
             )
 
+        self.gdn_bnd_packs: Dict[int, FP8LinearWeight] = {
+            gl_k: FP8LinearWeight.from_bf16(
+                torch.cat(ws_list, dim=0).contiguous(), use_fp8=do_fp8
+            )
+            for gl_k, ws_list in gdn_bnd_cat_map.items()
+        }
         self.final_norm_w = sd["norm.weight"].to(torch.bfloat16).contiguous()
 
-        # 3. Pack QSP-Bridge
-        self.cluster_token_ids = (
-            sd["bridge.cluster_token_ids"].to(torch.int32).contiguous()
-        )
-        self.cluster_is_novel = (
-            sd["bridge.cluster_is_novel"].to(torch.bool).contiguous()
-        )
-
+        # 3. Pack Pre-MLP 2-Hop Minimal Top-16 Sharp Soft-Token Spine
         B = cfg.num_proposals
         nh_q = cfg.qsp_num_heads
         slopes_q = torch.tensor(
@@ -750,107 +903,74 @@ class Qwen4DSpine2DraftModel(nn.Module):
         )
         self.qsp_alibi = (slopes_q.view(nh_q, 1, 1) * dist_q.unsqueeze(0)).contiguous()
 
+        self.hop_layers: Tuple[int, ...] = (
+            tuple(int(x) for x in cfg.qsp_hop_layers) if cfg.enable_qsp_bridge else ()
+        )
+        self.layer_to_hop: Dict[int, int] = {
+            lid: hi for hi, lid in enumerate(self.hop_layers)
+        }
         self.qsp_hops: List[dict] = []
-        num_hops = cfg.num_hidden_layers - 1
-        for hop in range(num_hops):
-            w_rgd = torch.cat(
-                (
-                    sd[f"bridge.read_gate.{hop}.weight"],
-                    sd[f"bridge.read_down.{hop}.weight"],
-                ),
-                dim=0,
-            ).contiguous()
-            w_hna = torch.cat(
-                (
-                    sd["bridge.pfx_q.weight"],
-                    sd["bridge.gate_q.weight"],
-                    sd[f"bridge.ctx_mods.{hop}.weight"],
-                ),
-                dim=0,
-            ).contiguous()
-            w_ena = torch.cat(
-                (
-                    sd["bridge.pfx_k.weight"],
-                    sd["bridge.pfx_v.weight"],
-                    sd["bridge.adj_v.weight"],
-                    sd["bridge.gate_e.weight"],
-                    sd[f"bridge.steer_e_projs.{hop}.weight"],
-                ),
-                dim=0,
-            ).contiguous()
-            beta_v = float(
-                (
-                    0.5 + 11.5 * torch.sigmoid(sd["bridge.raw_inv_temp"][hop].float())
-                ).item()
+        if cfg.enable_qsp_bridge and len(self.hop_layers) > 0:
+            w_q_spine = FP8LinearWeight.from_bf16(
+                sd["bridge.pfx_q.weight"].contiguous(), use_fp8=do_fp8
             )
-            w_sc_v = float(sd["bridge.write_scales"][hop].float().item())
-            st_sc_v = float(sd["bridge.steer_scales"][hop].float().item())
-            res_sc_v = float(sd["bridge.read_res_scales"][hop].float().item())
-            read_up_scaled = (
-                (sd[f"bridge.read_up.{hop}.weight"].float() * res_sc_v)
-                .to(torch.bfloat16)
-                .contiguous()
+            w_kv_spine = FP8LinearWeight.from_bf16(
+                torch.cat(
+                    (sd["bridge.pfx_k.weight"], sd["bridge.pfx_v.weight"]), dim=0
+                ).contiguous(),
+                use_fp8=do_fp8,
             )
-            steer_out_scaled = (
-                (sd[f"bridge.steer_out_projs.{hop}.weight"].float() * st_sc_v)
-                .to(torch.bfloat16)
-                .contiguous()
-            )
-            self.qsp_hops.append(
-                {
-                    "read_norm_w": sd[f"bridge.read_norms.{hop}.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "w_read_gd": FP8LinearWeight.from_bf16(w_rgd, use_fp8=do_fp8),
-                    "read_up_w": read_up_scaled,
-                    "router_w": FP8LinearWeight.from_bf16(
-                        sd[f"bridge.cluster_routers.{hop}.weight"], use_fp8=do_fp8
+            for hop in range(len(self.hop_layers)):
+                w_rgd = torch.cat(
+                    (
+                        sd[f"bridge.read_gate.{hop}.weight"],
+                        sd[f"bridge.read_down.{hop}.weight"],
                     ),
-                    "beta": beta_v,
-                    "emb_norm_w": sd[f"bridge.emb_norms.{hop}.weight"]
+                    dim=0,
+                ).contiguous()
+                beta_v = float(
+                    (
+                        0.5
+                        + 11.5 * torch.sigmoid(sd["bridge.raw_inv_temp"][hop].float())
+                    ).item()
+                )
+                w_sc_v = float(sd["bridge.write_scales"][hop].float().item())
+                res_sc_v = float(sd["bridge.read_res_scales"][hop].float().item())
+                read_up_scaled_t = (
+                    (sd[f"bridge.read_up.{hop}.weight"].float() * res_sc_v)
                     .to(torch.bfloat16)
-                    .contiguous(),
-                    "state_norm_w": sd[f"bridge.state_norms.{hop}.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "w_hn_all": FP8LinearWeight.from_bf16(w_hna, use_fp8=do_fp8),
-                    "w_en_all": FP8LinearWeight.from_bf16(w_ena, use_fp8=do_fp8),
-                    "gate_bias": sd["bridge.gate_biases"][hop].float().contiguous(),
-                    "rec_bias": sd["bridge.rec_gate_biases"][max(0, hop - 1)]
-                    .float()
-                    .contiguous(),
-                    "write_proj": FP8LinearWeight.from_bf16(
-                        sd[f"bridge.write_projs.{hop}.weight"], use_fp8=do_fp8
-                    ),
-                    "write_scale": w_sc_v,
-                    "steer_out": FP8LinearWeight.from_bf16(
-                        steer_out_scaled, use_fp8=do_fp8
-                    ),
-                }
-            )
+                    .t()
+                    .contiguous()
+                )
+                self.qsp_hops.append(
+                    {
+                        "read_norm_w": sd[f"bridge.read_norms.{hop}.weight"]
+                        .to(torch.bfloat16)
+                        .contiguous(),
+                        "w_read_gd": FP8LinearWeight.from_bf16(w_rgd, use_fp8=do_fp8),
+                        "read_up_w_t": read_up_scaled_t,
+                        "beta": beta_v,
+                        "emb_norm_w": sd[f"bridge.emb_norms.{hop}.weight"]
+                        .to(torch.bfloat16)
+                        .contiguous(),
+                        "state_norm_w": sd[f"bridge.state_norms.{hop}.weight"]
+                        .to(torch.bfloat16)
+                        .contiguous(),
+                        "w_q_spine": w_q_spine,
+                        "w_kv_spine": w_kv_spine,
+                        "write_proj": FP8LinearWeight.from_bf16(
+                            sd[f"bridge.write_projs.{hop}.weight"], use_fp8=do_fp8
+                        ),
+                        "write_scale": w_sc_v,
+                    }
+                )
 
-        self.innov_norm_w = (
-            sd["bridge.innov_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.spine_norm_w = (
-            sd["bridge.spine_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.innov_down = FP8LinearWeight.from_bf16(
-            sd["bridge.innov_down.weight"], use_fp8=do_fp8
-        )
-        self.innov_up = FP8LinearWeight.from_bf16(
-            sd["bridge.innov_up.weight"], use_fp8=do_fp8
-        )
-
-        # 4. Pack L2-Resident `CausalTailCorrector`
+        # 4. Pack Single-Vocab `E` L2-Resident `CausalTailCorrector`
         self.tail_hn_w = (
             sd["tail_corrector.h_norm.weight"].to(torch.bfloat16).contiguous()
         )
         self.tail_en_w = (
             sd["tail_corrector.embed_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.tail_ln_w = (
-            sd["tail_corrector.lm_norm.weight"].to(torch.bfloat16).contiguous()
         )
         t_gu = torch.cat(
             (
@@ -859,42 +979,43 @@ class Qwen4DSpine2DraftModel(nn.Module):
             ),
             dim=0,
         ).contiguous()
-        t_qkv = torch.cat(
-            (
-                sd["tail_corrector.pfx_q.weight"],
-                sd["tail_corrector.pfx_k.weight"],
-                sd["tail_corrector.pfx_v.weight"],
-            ),
-            dim=0,
-        ).contiguous()
         self.tail_w_gu = FP8LinearWeight.from_bf16(t_gu, use_fp8=do_fp8)
         self.tail_down = FP8LinearWeight.from_bf16(
             sd["tail_corrector.down_proj.weight"], use_fp8=do_fp8
         )
-        self.tail_pfx_norm_w = (
-            sd["tail_corrector.pfx_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.tail_w_qkv = FP8LinearWeight.from_bf16(t_qkv, use_fp8=do_fp8)
-        self.tail_pfx_o = FP8LinearWeight.from_bf16(
-            sd["tail_corrector.pfx_o.weight"], use_fp8=do_fp8
-        )
+        if cfg.tail_use_self_attn:
+            t_qkv = torch.cat(
+                (
+                    sd["tail_corrector.pfx_q.weight"],
+                    sd["tail_corrector.pfx_k.weight"],
+                    sd["tail_corrector.pfx_v.weight"],
+                ),
+                dim=0,
+            ).contiguous()
+            self.tail_pfx_norm_w: Optional[torch.Tensor] = (
+                sd["tail_corrector.pfx_norm.weight"].to(torch.bfloat16).contiguous()
+            )
+            self.tail_w_qkv: Optional[FP8LinearWeight] = FP8LinearWeight.from_bf16(
+                t_qkv, use_fp8=do_fp8
+            )
+            self.tail_pfx_o: Optional[FP8LinearWeight] = FP8LinearWeight.from_bf16(
+                sd["tail_corrector.pfx_o.weight"], use_fp8=do_fp8
+            )
+            nh_t = cfg.tail_num_heads
+            slopes_t = torch.tensor(
+                [-0.25 * (2.0 ** (i / max(1, nh_t - 1))) for i in range(nh_t)],
+                device=dev,
+                dtype=torch.float32,
+            )
+            self.tail_alibi: Optional[torch.Tensor] = (
+                slopes_t.view(nh_t, 1, 1) * dist_q.unsqueeze(0)
+            ).contiguous()
+        else:
+            self.tail_pfx_norm_w = None
+            self.tail_w_qkv = None
+            self.tail_pfx_o = None
+            self.tail_alibi = None
 
-        nh_t = cfg.tail_num_heads
-        slopes_t = torch.tensor(
-            [-0.25 * (2.0 ** (i / max(1, nh_t - 1))) for i in range(nh_t)],
-            device=dev,
-            dtype=torch.float32,
-        )
-        self.tail_alibi = (slopes_t.view(nh_t, 1, 1) * dist_q.unsqueeze(0)).contiguous()
-
-        self._clsm_gate_rank = max(
-            (
-                int(lp["gdn"]["gate_s_down_b"].numel())
-                for lp in self.layers_pack
-                if lp["gdn"] is not None
-            ),
-            default=128,
-        )
         self._ws = DSpine2GraphWorkspace(
             max_bs=max_bs,
             cfg=cfg,
@@ -905,8 +1026,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
             local_kv_heads=self._local_kv_heads,
             local_v_heads=self._local_v_heads,
             tp_size=self._tp_size,
-            clsm_gate_rank=self._clsm_gate_rank,
         )
+        pt.setup(self)
         self._raw_state.clear()
         self._packed = True
 
@@ -922,9 +1043,156 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 local_kv_heads=self._local_kv_heads,
                 local_v_heads=self._local_v_heads,
                 tp_size=self._tp_size,
-                clsm_gate_rank=self._clsm_gate_rank,
             )
         return self._ws
+
+    def _run_minimal_spine_hop(
+        self,
+        *,
+        hop_idx: int,
+        c: int,
+        raw_e_a: torch.Tensor,
+        valid_prev: torch.Tensor,
+        h: torch.Tensor,
+        hn: torch.Tensor,
+        post_norm_w: torch.Tensor,
+        has_ctx_next: bool,
+        ctx_next: torch.Tensor,
+        ws: DSpine2GraphWorkspace,
+        xq_2048: torch.Tensor,
+        xq_sc: torch.Tensor,
+    ) -> None:
+        cfg = self.cfg
+        B = cfg.num_proposals
+        H = cfg.hidden_size
+        S_snd = B - 1
+        N_snd = c * S_snd
+        N_rows = c * B
+        do_fp8 = self.use_fp8
+        eps = cfg.rms_norm_eps
+        hv = self.qsp_hops[hop_idx]
+
+        hq_n = ws.qsp_hq_n[:N_snd]
+        snd_fp8 = ws.qsp_snd_fp8[:N_snd] if do_fp8 else ws.dummy_bf16
+        snd_sc = ws.qsp_snd_sc
+        hn_7 = ws.qsp_hn7[:c] if not do_fp8 else ws.dummy_bf16
+
+        # 1. `hn_7` (`xq_2048, xq_sc`) and `hq_n` (`snd_fp8, snd_sc`) are already pre-normalized & quantized!
+        q_spine = linear_fp8_or_bf16(
+            hn_7 if not do_fp8 else None,
+            hv["w_q_spine"],
+            x_fp8=(xq_2048 if do_fp8 else None),
+            x_scale=(xq_sc if do_fp8 else None),
+        ).view(c, B, cfg.qsp_spine_dim)
+
+        gd_qsp = linear_fp8_or_bf16(
+            hq_n if not do_fp8 else None,
+            hv["w_read_gd"],
+            x_fp8=(snd_fp8 if do_fp8 else None),
+            x_scale=(snd_sc if do_fp8 else None),
+        )
+        v_act = ws.qsp_vact[:N_snd]
+        _swiglu_bf16_or_fp8_kernel[(N_snd,)](
+            gd_qsp,
+            v_act,
+            ws.dummy_bf16,
+            snd_sc,
+            WRITE_FP8=False,
+            D_FF=cfg.qsp_translator_rank,
+            BLOCK_FF=512,
+            num_warps=4,
+        )
+        h_q = _residual_addmm(hq_n, v_act, hv["read_up_w_t"])
+        logits_core = linear_fp8_or_bf16(
+            h_q,
+            self.lm_core_pack,
+            scratch_fp8=ws.scratch_fp8,
+            scratch_scale=ws.scratch_sc,
+        )
+
+        # 2. Two-Stage L2-Resident `Core-8192` Top-16 Sharp Soft-Token Readout + Anchor Prepend + `emb_norm` + FP8
+        top_v_buf = ws.qsp_top_vals[:N_snd]
+        top_i_buf = ws.qsp_top_ids[:N_snd]
+        _qsp_core8k_tile_top16_kernel[(N_snd, ws.n_tiles_core)](
+            logits_core,
+            top_v_buf,
+            top_i_buf,
+            cfg.qsp_core_k,
+            logits_core.stride(0),
+            N_TILES_CORE=ws.n_tiles_core,
+            BLOCK_CORE=512,
+            TOP_M=ws.top_m,
+            num_warps=4,
+        )
+        en_7 = ws.qsp_en7[:c] if not do_fp8 else ws.dummy_bf16
+        kv_grp128 = bool(do_fp8 and hv["w_kv_spine"].block_fp8)
+        _qsp_top16_gather_emb_and_norm_fp8_kernel[(c, B)](
+            raw_e_a,
+            top_v_buf,
+            top_i_buf,
+            self.emb_core_bf,
+            hv["emb_norm_w"],
+            en_7,
+            xq_2048,
+            xq_sc,
+            hv["beta"],
+            eps,
+            cfg.qsp_core_k,
+            B=B,
+            TOP_M=ws.top_m,
+            CAND_CAP=ws.qsp_cand_cap,
+            PAD_CAND=ws.qsp_pad_cand,
+            WRITE_FP8=do_fp8,
+            D=H,
+            GROUP128=kv_grp128,
+            num_warps=8,
+        )
+        kv_spine = linear_fp8_or_bf16(
+            en_7 if not do_fp8 else None,
+            hv["w_kv_spine"],
+            x_fp8=(xq_2048 if do_fp8 else None),
+            x_scale=(xq_sc if do_fp8 else None),
+        ).view(c, B, 2 * cfg.qsp_spine_dim)
+
+        # 3. 8-Head 7x7 Causal ALiBi Minimal Spine + Direct FP8 Quant -> RMS-Writeback + Next Layernorm
+        u_bf = ws.qsp_u_bf[:N_rows] if not do_fp8 else ws.dummy_bf16
+        u_fp8 = ws.qsp_u_fp8[:N_rows] if do_fp8 else ws.dummy_bf16
+        u_sc = ws.qsp_u_sc
+        wp_grp128 = bool(do_fp8 and hv["write_proj"].block_fp8)
+        _qsp_spine7_minimal_fp8_kernel[(c, B)](
+            q_spine,
+            kv_spine,
+            self.qsp_alibi,
+            u_bf,
+            u_fp8,
+            u_sc,
+            B=B,
+            WRITE_FP8=do_fp8,
+            GROUP128=wp_grp128,
+            num_warps=4,
+        )
+        wproj_out = linear_fp8_or_bf16(
+            u_bf if not do_fp8 else None,
+            hv["write_proj"],
+            x_fp8=(u_fp8 if do_fp8 else None),
+            x_scale=(u_sc if do_fp8 else None),
+        )
+        _qsp_rms_writeback_ctx_rmsnorm_kernel[(c, B)](
+            h,
+            wproj_out,
+            ctx_next,
+            valid_prev,
+            post_norm_w,
+            h,
+            hn,
+            hv["write_scale"],
+            eps,
+            B=B,
+            HAS_CTX_NEXT=has_ctx_next,
+            DO_NORM=True,
+            D=H,
+            num_warps=8,
+        )
 
     @torch.no_grad()
     def forward_draft_step(
@@ -960,15 +1228,17 @@ class Qwen4DSpine2DraftModel(nn.Module):
         u_rand: Optional[torch.Tensor] = None,  # [c, 7] fp32
         pass1_topk_override: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """Execute full 5-Layer CLSM+QSP Backbone + Pass-1 Fast Top-K + 7-Step Tail Walk.
+        """Execute full 5-Layer Static-CLSM + Pre-MLP Top-16 Spine + Pass-1 Top-K + Single-E Tail Walk.
 
-        Returns `(out_toks [c, 7], cand_ids [c, 7, K], cand_probs [c, 7, K] or None)`.
+        Returns `(out_toks [c, 7], cand_ids [7, c, K] or [c, 7, K], cand_probs [c, 7, K] or None)`.
         100% CUDA-Graph safe (0 host-device syncs, 0 dynamic tensor allocations).
         """
         cfg = self.cfg
         c = anc_tok.shape[0]
         B = cfg.num_proposals  # 7
         H = cfg.hidden_size  # 2048
+        S_snd = B - 1
+        N_snd = c * S_snd
         eps = cfg.rms_norm_eps
         do_fp8 = self.use_fp8
         ws = self.ensure_workspace(c)
@@ -985,7 +1255,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
         kv_cols = n_kvh * 512
         k_dim_gdn = n_hk * 128
         v_dim_gdn = n_hv * 128
-        wy_kvzab_cols = k_dim_gdn + 2 * v_dim_gdn + 2 * n_hv
 
         # --- 1. Fused Entry & Pre-Folded 5-Layer Target Context ---
         raw_e_a = F.embedding(anc_tok, self.embed_w)
@@ -999,14 +1268,19 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 self.aux_down,
                 scratch_fp8=ws.scratch_fp8,
                 scratch_scale=ws.scratch_sc,
-            ).float()
-        ).to(torch.bfloat16)
-        h_fused = h_prev + F.linear(aux_lat, self.aux_up_w)
+            )
+        )
+        h_fused = _residual_addmm(h_prev, aux_lat, self.aux_up_w_t)
 
         mtp_cat = ws.mtp_cat[:c]
         si_cat = ws.si_cat[:c]
+        mtp_fp8 = ws.mtp_cat_fp8[:c] if do_fp8 else ws.dummy_bf16
+        si_fp8 = ws.si_cat_fp8[:c] if do_fp8 else ws.dummy_bf16
+        mtp_sc = ws.mtp_sc
+        si_sc = ws.si_sc
         anc_rms = ws.anc_rms[:c]
-        _entry_dual_eh_norm_kernel[(c,)](
+        entry_grp128 = bool(do_fp8 and self.mtp_eh.block_fp8 and self.si_down.block_fp8)
+        _entry_dual_eh_norm_fp8_kernel[(c,)](
             raw_e_a,
             h_fused,
             valid_prev,
@@ -1016,59 +1290,84 @@ class Qwen4DSpine2DraftModel(nn.Module):
             self.si_hw,
             mtp_cat,
             si_cat,
+            mtp_fp8,
+            mtp_sc,
+            si_fp8,
+            si_sc,
             anc_rms,
             eps,
+            WRITE_FP8=do_fp8,
             D=H,
+            GROUP128=entry_grp128,
             num_warps=8,
         )
+        use_mtp_fp8 = do_fp8 and self.mtp_eh.use_fp8
         mtp_delta = linear_fp8_or_bf16(
-            mtp_cat,
+            mtp_cat if not use_mtp_fp8 else None,
             self.mtp_eh,
-            scratch_fp8=ws.scratch_fp8,
-            scratch_scale=ws.scratch_sc,
+            x_fp8=(mtp_fp8 if use_mtp_fp8 else None),
+            x_scale=(mtp_sc if use_mtp_fp8 else None),
         )
-        si_lat_raw = linear_fp8_or_bf16(
-            si_cat,
-            self.si_down,
-            scratch_fp8=ws.scratch_fp8,
-            scratch_scale=ws.scratch_sc,
+        use_si_fp8 = do_fp8 and self.si_down.use_fp8
+        si_lat = F.silu(
+            linear_fp8_or_bf16(
+                si_cat if not use_si_fp8 else None,
+                self.si_down,
+                x_fp8=(si_fp8 if use_si_fp8 else None),
+                x_scale=(si_sc if use_si_fp8 else None),
+            )
         )
-        si_lat = F.silu(si_lat_raw.float()).to(torch.bfloat16)
         tail_delta = (
-            torch.bmm(si_lat.view(c, 6, 512).transpose(0, 1), self.si_up)
+            torch.bmm(
+                si_lat.view(c, S_snd, cfg.ctx_slot_rank).transpose(0, 1), self.si_up
+            )
             .transpose(0, 1)
             .contiguous()
         )
 
-        vp_m = valid_prev.view(c, 1).to(torch.bfloat16)
-        taps6 = torch.cat(
-            (aux_prev * vp_m.unsqueeze(-1), (h_prev * vp_m).unsqueeze(1)), dim=1
-        )
-        base_ctx = linear_fp8_or_bf16(
-            taps6.reshape(c, 6 * H),
-            self.ctx_proj,
-            scratch_fp8=ws.scratch_fp8,
-            scratch_scale=ws.scratch_sc,
-        )
-        res_ctx_5 = torch.matmul(taps6.permute(0, 2, 1), self.probs_5x6_t).permute(
-            2, 0, 1
-        )
-        raw_ctx_5 = (base_ctx.unsqueeze(0) + res_ctx_5).contiguous().view(5 * c, H)
-        ctx5_n = ws.ctx5_norm[: 5 * c]
-        _rmsnorm_bf16_and_fp8_kernel[(5 * c,)](
-            raw_ctx_5,
-            self.ctx_norm_w,
-            ctx5_n,
-            ws.dummy_bf16,
-            ws.xq_sc,
-            H,
-            eps,
-            WRITE_BF16=True,
-            WRITE_FP8=False,
-            D=H,
-            num_warps=8,
-        )
-        all_ctx_deltas = torch.bmm(ctx5_n.view(5, c, H), self.w_ctx_inject_5_t)
+        has_ctx = self.ctx_proj is not None
+        if has_ctx:
+            assert (
+                self.ctx_norm_w is not None
+                and self.probs_5x6_t is not None
+                and self.w_ctx_inject_5_t is not None
+            )
+            L_cnt = cfg.num_hidden_layers
+            vp_m = valid_prev.view(c, 1).to(torch.bfloat16)
+            taps6 = torch.cat(
+                (aux_prev * vp_m.unsqueeze(-1), (h_prev * vp_m).unsqueeze(1)), dim=1
+            )
+            base_ctx = linear_fp8_or_bf16(
+                taps6.reshape(c, 6 * H),
+                self.ctx_proj,
+                scratch_fp8=ws.scratch_fp8,
+                scratch_scale=ws.scratch_sc,
+            )
+            res_ctx_5 = torch.matmul(taps6.permute(0, 2, 1), self.probs_5x6_t).permute(
+                2, 0, 1
+            )
+            raw_ctx_5 = (
+                (base_ctx.unsqueeze(0) + res_ctx_5).contiguous().view(L_cnt * c, H)
+            )
+            ctx5_n = ws.ctx5_norm[: L_cnt * c]
+            _rmsnorm_bf16_and_fp8_kernel[(L_cnt * c,)](
+                raw_ctx_5,
+                self.ctx_norm_w,
+                ctx5_n,
+                ws.dummy_bf16,
+                ws.xq_sc,
+                H,
+                eps,
+                WRITE_BF16=True,
+                WRITE_FP8=False,
+                D=H,
+                num_warps=8,
+            )
+            all_ctx_deltas = torch.bmm(ctx5_n.view(L_cnt, c, H), self.w_ctx_inject_5_t)
+            ctx0_arg = all_ctx_deltas[0]
+        else:
+            all_ctx_deltas = None
+            ctx0_arg = ws.dummy_bf16
 
         h = ws.h_buf[:c]
         hn = ws.hn_buf[:c]
@@ -1079,109 +1378,71 @@ class Qwen4DSpine2DraftModel(nn.Module):
             self.si_embed,
             anc_rms,
             valid_prev,
-            all_ctx_deltas[0],
+            ctx0_arg,
             self.layers_pack[0]["in_norm_w"],
             h,
             hn,
             eps,
+            HAS_CTX0=has_ctx,
             D=H,
             num_warps=8,
         )
 
-        # --- 2. Five-Layer Backbone (`QSA` + `CLSM GDN` + `DenseSwiGLU` + `QSP-Bridge`) ---
+        # --- 2. Five-Layer Backbone (`QSA` + Static-Gated `CLSM` + Pre-MLP `Top-16` Spine + `DenseSwiGLU`) ---
         split_k = choose_qsa_split_k(c, self._num_sms, n_kvh)
-        q_steer: Optional[torch.Tensor] = None
-        u_spine: Optional[torch.Tensor] = None
-        e_in_last: Optional[torch.Tensor] = None
         hn_conv = ws.hn_conv[:c]
         xq_2048 = (
             ws.xq_fp8.view(-1)[: N_rows * H].view(N_rows, H)
             if do_fp8
             else ws.dummy_bf16
         )
-        xq_sc = ws.xq_sc[:N_rows]
-        xkv_2048 = (
-            ws.xkv_fp8.view(-1)[: N_rows * H].view(N_rows, H)
-            if do_fp8
-            else ws.dummy_bf16
-        )
-        xkv_sc = ws.xkv_sc[:N_rows]
+        xq_sc = ws.xq_sc
 
-        gdn_bnd_proj_cache: Dict[Tuple[int, str], torch.Tensor] = {}
-        for lp in self.layers_pack:
-            gd = lp["gdn"]
-            if gd is not None:
-                key_b = (gd["target_lid"], gd["mode"])
-                if key_b not in gdn_bnd_proj_cache:
-                    bx = gdn_bnd_x[gd["target_lid"]]
-                    w_b = gd["w_q"] if gd["mode"] == "readonly" else gd["w_qkv_bnd"]
-                    gdn_bnd_proj_cache[key_b] = linear_fp8_or_bf16(
-                        bx,
-                        w_b,
-                        scratch_fp8=ws.scratch_fp8,
-                        scratch_scale=ws.scratch_sc,
-                    ).contiguous()
+        # Single fused boundary projection per unique Target GDN layer (`L34` shared across `L2` & `L3`!)
+        gdn_bnd_proj_cache: Dict[int, torch.Tensor] = {
+            gl_k: linear_fp8_or_bf16(
+                gdn_bnd_x[gl_k],
+                w_bnd_pack,
+                scratch_fp8=ws.scratch_fp8,
+                scratch_scale=ws.scratch_sc,
+            ).contiguous()
+            for gl_k, w_bnd_pack in self.gdn_bnd_packs.items()
+        }
 
         for li, lp in enumerate(self.layers_pack):
             res_attn = h
-            has_steer = q_steer is not None
             ak = F.linear(hn, lp["attn_conv_proj"])
-            _dflash_conv2_prep_steer_quant_fp8_kernel[(c, B)](
+            attn_grp128 = bool(do_fp8 and lp["qsa_w_qkv"].block_fp8)
+            _dflash_conv2_prep_quant_fp8_kernel[(c, B)](
                 hn,
                 ak,
                 lp["attn_conv_base"],
-                q_steer if has_steer else hn,
                 hn_conv,
                 xq_2048,
                 xq_sc,
-                xkv_2048,
-                xkv_sc,
                 B=B,
-                HAS_STEER=has_steer,
                 WRITE_FP8=do_fp8,
                 D=H,
+                GROUP128=attn_grp128,
                 num_warps=8,
             )
 
             # 2A. Zero-Copy Split-K Indirect Paged QSA Flash-GQA
-            if not has_steer:
-                use_qkv_fp8 = do_fp8 and lp["qsa_w_qkv"].use_fp8
-                qkv_all = linear_fp8_or_bf16(
-                    hn_conv,
-                    lp["qsa_w_qkv"],
-                    x_fp8=(xq_2048 if use_qkv_fp8 else None),
-                    x_scale=(xq_sc if use_qkv_fp8 else None),
-                )
-                q_src = qkv_all.view(N_rows, q_cols + kv_cols)
-                kv_src = q_src
-                kv_col_off = q_cols
-            else:
-                use_q_fp8 = do_fp8 and lp["qsa_w_q"].use_fp8
-                use_kv_fp8 = do_fp8 and lp["qsa_w_kv"].use_fp8
-                hq_bf = (hn_conv + q_steer) if not use_q_fp8 else hn_conv
-                hkv_bf = (hn_conv + 0.5 * q_steer) if not use_kv_fp8 else hn_conv
-                qg_out = linear_fp8_or_bf16(
-                    hq_bf,
-                    lp["qsa_w_q"],
-                    x_fp8=(xq_2048 if use_q_fp8 else None),
-                    x_scale=(xq_sc if use_q_fp8 else None),
-                )
-                kv_out = linear_fp8_or_bf16(
-                    hkv_bf,
-                    lp["qsa_w_kv"],
-                    x_fp8=(xkv_2048 if use_kv_fp8 else None),
-                    x_scale=(xkv_sc if use_kv_fp8 else None),
-                )
-                q_src = qg_out.view(N_rows, q_cols)
-                kv_src = kv_out.view(N_rows, kv_cols)
-                kv_col_off = 0
+            use_qkv_fp8 = do_fp8 and lp["qsa_w_qkv"].use_fp8
+            qkv_all = linear_fp8_or_bf16(
+                hn_conv if not use_qkv_fp8 else None,
+                lp["qsa_w_qkv"],
+                x_fp8=(xq_2048 if use_qkv_fp8 else None),
+                x_scale=(xq_sc if use_qkv_fp8 else None),
+            )
+            q_src = qkv_all.view(N_rows, q_cols + kv_cols)
 
             q_grp = ws.q_grp[:c]
             k_blk = ws.k_blk[:c]
             v_blk = ws.v_blk[:c]
             _qsa_qkv_exact_prep_kernel[(N_rows, n_qh + n_kvh)](
                 q_src,
-                kv_src,
+                q_src,
                 anc_pos,
                 self.rope_inv_freq,
                 lp["qsa_q_norm_1p"],
@@ -1191,8 +1452,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 k_blk,
                 v_blk,
                 q_src.stride(0),
-                kv_src.stride(0),
-                kv_col_off,
+                q_src.stride(0),
+                q_cols,
                 eps,
                 N_QH=n_qh,
                 N_KVH=n_kvh,
@@ -1259,7 +1520,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
             )
 
             ao_heads = ws.ao_heads[:c]
-            qsa_stats = ws.qsa_stats[:c]
             _qsa_combine_blk7_sink_gate_kernel[(N_rows, n_qh)](
                 q_grp,
                 k_blk,
@@ -1269,7 +1529,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 lse_part,
                 lp["qsa_sink"],
                 ao_heads,
-                qsa_stats,
                 q_src.stride(0),
                 SPLIT_K=split_k,
                 N_QH=n_qh,
@@ -1286,53 +1545,39 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 scratch_scale=ws.scratch_sc,
             )
 
-            # 2B. Register-Resident CLSM GDN Reader (`L2: readonly`, `L3, L4: inblock_wy`)
+            # 2B. Pre-Folded Static-Gated CLSM GDN Reader (`L2: readonly`, `L3, L4: single-GEMM inblock_wy`)
             gd = lp["gdn"]
             if gd is None:
                 if self._tp_size > 1:
                     ao = self._tp_all_reduce_inplace(ao)
-                ao = ao + F.linear(
-                    F.silu(F.linear(ao, lp["qsa_oadapt_down"])), lp["qsa_oadapt_up"]
-                )
+                if lp["qsa_oadapt_down"] is not None:
+                    ao_2d = ao.view(N_rows, H)
+                    ao = _residual_addmm(
+                        ao_2d,
+                        F.silu(F.linear(ao_2d, lp["qsa_oadapt_down"])),
+                        lp["qsa_oadapt_up_t"],
+                    ).view(c, B, H)
+                go_scaled = ws.dummy_bf16
+                has_go = False
             else:
                 gl = gd["target_lid"]
-                qkv_bnd = gdn_bnd_proj_cache[(gl, gd["mode"])]
+                qkv_bnd = gdn_bnd_proj_cache[gl]
                 ssm_pool = gdn_ssm_pools[gl]
                 direct_st = gdn_mamba_slots is None
                 mslots = anc_tok if direct_st else gdn_mamba_slots
 
                 if gd["mode"] == "readonly":
-                    if not has_steer:
-                        use_qz_fp8 = do_fp8 and gd["w_qz"].use_fp8
-                        qz = linear_fp8_or_bf16(
-                            hn_conv,
-                            gd["w_qz"],
-                            x_fp8=(xq_2048 if use_qz_fp8 else None),
-                            x_scale=(xq_sc if use_qz_fp8 else None),
-                        ).view(c, B, k_dim_gdn + v_dim_gdn)
-                        q_d = qz
-                        z_src = qz.view(N_rows, k_dim_gdn + v_dim_gdn)
-                        z_off = k_dim_gdn
-                    else:
-                        use_gq_fp8 = do_fp8 and gd["w_q"].use_fp8
-                        q_d = linear_fp8_or_bf16(
-                            (hn_conv + q_steer) if not use_gq_fp8 else hn_conv,
-                            gd["w_q"],
-                            x_fp8=(xq_2048 if use_gq_fp8 else None),
-                            x_scale=(xq_sc if use_gq_fp8 else None),
-                        ).view(c, B, k_dim_gdn)
-                        z_only = linear_fp8_or_bf16(
-                            hn_conv,
-                            gd["w_z"],
-                            scratch_fp8=ws.scratch_fp8,
-                            scratch_scale=ws.scratch_sc,
-                        )
-                        z_src = z_only.view(N_rows, v_dim_gdn)
-                        z_off = 0
-
+                    use_qz_fp8 = do_fp8 and gd["w_qz"].use_fp8
+                    qz = linear_fp8_or_bf16(
+                        hn_conv if not use_qz_fp8 else None,
+                        gd["w_qz"],
+                        x_fp8=(xq_2048 if use_qz_fp8 else None),
+                        x_scale=(xq_sc if use_qz_fp8 else None),
+                    ).view(c, B, k_dim_gdn + v_dim_gdn)
+                    z_src = qz.view(N_rows, k_dim_gdn + v_dim_gdn)
                     _gdn_conv4_silu_l2norm_prep_kernel[(c, n_hv)](
-                        q_d,
-                        q_d,
+                        qz,
+                        qz,
                         qkv_bnd,
                         gdn_bnd_valid,
                         gd["conv_w"],
@@ -1343,10 +1588,11 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         ws.gdn_v[:c],
                         ws.gdn_g[:c],
                         ws.gdn_beta[:c],
-                        q_d.stride(1),
-                        q_d.stride(1),
+                        qz.stride(1),
+                        qz.stride(1),
                         qkv_bnd.stride(1),
                         0,
+                        gd["bnd_col_off"],
                         IS_WY=False,
                         N_HV=n_hv,
                         N_HK=n_hk,
@@ -1367,7 +1613,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         ssm_pool.stride(0),
                         ssm_pool.stride(1),
                         z_src.stride(0),
-                        z_off,
+                        k_dim_gdn,
                         eps,
                         IS_WY=False,
                         K_LAST=gdn_k_last,
@@ -1376,27 +1622,17 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         num_warps=4,
                     )
                 else:
-                    use_gq_fp8 = do_fp8 and gd["w_q"].use_fp8
-                    q_in_bf = (
-                        ((hn_conv + q_steer) if has_steer else hn_conv)
-                        if not use_gq_fp8
-                        else hn_conv
-                    )
-                    q_d = linear_fp8_or_bf16(
-                        q_in_bf,
-                        gd["w_q"],
-                        x_fp8=(xq_2048 if use_gq_fp8 else None),
-                        x_scale=(xq_sc if use_gq_fp8 else None),
-                    ).view(c, B, k_dim_gdn)
-                    kvzab = linear_fp8_or_bf16(
-                        hn_conv,
-                        gd["w_kvzab"],
-                        scratch_fp8=ws.scratch_fp8,
-                        scratch_scale=ws.scratch_sc,
-                    ).view(c, B, wy_kvzab_cols)
+                    use_wy_fp8 = do_fp8 and gd["w_qkvzab"].use_fp8
+                    qkvzab_cols = gd["qkvzab_cols"]
+                    qkvzab = linear_fp8_or_bf16(
+                        hn_conv if not use_wy_fp8 else None,
+                        gd["w_qkvzab"],
+                        x_fp8=(xq_2048 if use_wy_fp8 else None),
+                        x_scale=(xq_sc if use_wy_fp8 else None),
+                    ).view(c, B, qkvzab_cols)
                     _gdn_conv4_silu_l2norm_prep_kernel[(c, n_hv)](
-                        q_d,
-                        kvzab,
+                        qkvzab,
+                        qkvzab,
                         qkv_bnd,
                         gdn_bnd_valid,
                         gd["conv_w"],
@@ -1407,23 +1643,24 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         ws.gdn_v[:c],
                         ws.gdn_g[:c],
                         ws.gdn_beta[:c],
-                        q_d.stride(1),
-                        kvzab.stride(1),
+                        qkvzab.stride(1),
+                        qkvzab.stride(1),
                         qkv_bnd.stride(1),
-                        0,
+                        k_dim_gdn,
+                        gd["bnd_col_off"],
                         IS_WY=True,
                         N_HV=n_hv,
                         N_HK=n_hk,
                         num_warps=4,
                     )
-                    kvzab_2d = kvzab.view(N_rows, wy_kvzab_cols)
+                    qkvzab_2d = qkvzab.view(N_rows, qkvzab_cols)
                     _gdn_state_wy7_gated_norm_kernel[(c, n_hv)](
                         ws.gdn_q[:c],
                         ws.gdn_k[:c],
                         ws.gdn_v[:c],
                         ws.gdn_g[:c],
                         ws.gdn_beta[:c],
-                        kvzab_2d,
+                        qkvzab_2d,
                         ssm_pool,
                         mslots,
                         valid_prev,
@@ -1431,8 +1668,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         ws.gdn_ogated[:N_rows],
                         ssm_pool.stride(0),
                         ssm_pool.stride(1),
-                        kvzab_2d.stride(0),
-                        k_dim_gdn + v_dim_gdn,
+                        qkvzab_2d.stride(0),
+                        2 * k_dim_gdn + v_dim_gdn,
                         eps,
                         IS_WY=True,
                         K_LAST=gdn_k_last,
@@ -1441,152 +1678,293 @@ class Qwen4DSpine2DraftModel(nn.Module):
                         num_warps=4,
                     )
 
-                go = linear_fp8_or_bf16(
+                go_scaled = linear_fp8_or_bf16(
                     ws.gdn_ogated[:N_rows],
                     gd["out_proj"],
                     scratch_fp8=ws.scratch_fp8,
                     scratch_scale=ws.scratch_sc,
                 )
-                s_lat_part = F.linear(
-                    qsa_stats.view(N_rows, 2 * n_qh), gd["gate_s_down_w"]
-                )
                 if self._tp_size > 1:
-                    s_dim = s_lat_part.shape[1]
-                    comm_cols = 2 * H + s_dim
-                    comm = ws.tp_comm_f32.view(-1)[: N_rows * comm_cols].view(
-                        N_rows, comm_cols
-                    )
+                    comm = ws.tp_comm_f32[:N_rows]
                     comm[:, :H].copy_(ao.view(N_rows, H))
-                    comm[:, H : 2 * H].copy_(go)
-                    comm[:, 2 * H : comm_cols].copy_(s_lat_part)
+                    comm[:, H : 2 * H].copy_(go_scaled)
                     comm = self._tp_all_reduce_inplace(comm)
                     ao = comm[:, :H].to(torch.bfloat16).view(c, B, H)
-                    go = comm[:, H : 2 * H].to(torch.bfloat16)
-                    s_lat_full = comm[:, 2 * H : comm_cols] + gd["gate_s_down_b"]
-                else:
-                    s_lat_full = s_lat_part + gd["gate_s_down_b"]
+                    go_scaled = comm[:, H : 2 * H].to(torch.bfloat16)
 
-                ao = ao + F.linear(
-                    F.silu(F.linear(ao, lp["qsa_oadapt_down"])), lp["qsa_oadapt_up"]
+                if lp["qsa_oadapt_down"] is not None:
+                    ao_2d = ao.view(N_rows, H)
+                    ao = _residual_addmm(
+                        ao_2d,
+                        F.silu(F.linear(ao_2d, lp["qsa_oadapt_down"])),
+                        lp["qsa_oadapt_up_t"],
+                    ).view(c, B, H)
+                has_go = True
+
+            # 2C. Attn-Conv Finish + Optional Pre-MLP Top-16 Minimal Spine Hop (`li in {3, 4}`)
+            is_pre_mlp_hop = (
+                cfg.enable_qsp_bridge
+                and cfg.qsp_inject_pos == "pre_mlp"
+                and (li in self.layer_to_hop)
+            )
+            if is_pre_mlp_hop:
+                hop_idx = self.layer_to_hop[li]
+                hv = self.qsp_hops[hop_idx]
+                q_grp128 = bool(do_fp8 and hv["w_q_spine"].block_fp8)
+                rg_grp128 = bool(do_fp8 and hv["w_read_gd"].block_fp8)
+                _dflash_conv2_finish_add_rmsnorm_kernel[(c, B)](
+                    ao,
+                    go_scaled,
+                    ak,
+                    lp["attn_conv_base"],
+                    res_attn,
+                    res_attn,
+                    hv["state_norm_w"],
+                    h,
+                    ws.qsp_hn7[:c] if not do_fp8 else ws.dummy_bf16,
+                    xq_2048,
+                    xq_sc,
+                    hv["read_norm_w"],
+                    ws.qsp_hq_n[:N_snd],
+                    ws.qsp_snd_fp8[:N_snd] if do_fp8 else ws.dummy_bf16,
+                    ws.qsp_snd_sc,
+                    eps,
+                    B=B,
+                    HAS_SUB2=has_go,
+                    HAS_EXTRA=False,
+                    DO_NORM=True,
+                    WRITE_NORM_BF16=(not do_fp8),
+                    WRITE_NORM_FP8=do_fp8,
+                    HAS_NORM2=True,
+                    B_NORM2=S_snd,
+                    NORM2_ON_PRIMARY_OUT=False,
+                    WRITE_NORM2_FP8=do_fp8,
+                    WRITE_NORM2_AMAX=False,
+                    NORM1_GROUP128=q_grp128,
+                    NORM2_GROUP128=rg_grp128,
+                    D=H,
+                    num_warps=8,
                 )
-                lat_g = F.silu(
-                    F.linear(hn_conv.view(N_rows, H), gd["gate_h_down_w"]).float()
-                    + s_lat_full
-                ).to(torch.bfloat16)
-                dyn_g = F.linear(lat_g, gd["gate_up_w"])
-                _clsm_gate_apply_add_kernel[(N_rows,)](
-                    ao.view(N_rows, H),
-                    go,
-                    dyn_g,
-                    gd["gate_base_scale"],
+                self._run_minimal_spine_hop(
+                    hop_idx=hop_idx,
+                    c=c,
+                    raw_e_a=raw_e_a,
+                    valid_prev=valid_prev,
+                    h=h,
+                    hn=hn,
+                    post_norm_w=lp["post_norm_w"],
+                    has_ctx_next=False,
+                    ctx_next=ws.dummy_bf16,
+                    ws=ws,
+                    xq_2048=xq_2048,
+                    xq_sc=xq_sc,
+                )
+            else:
+                _dflash_conv2_finish_add_rmsnorm_kernel[(c, B)](
+                    ao,
+                    go_scaled,
+                    ak,
+                    lp["attn_conv_base"],
+                    res_attn,
+                    res_attn,
+                    lp["post_norm_w"],
+                    h,
+                    hn,
+                    ws.dummy_bf16,
+                    xq_sc,
+                    self.final_norm_w,
+                    ws.dummy_bf16,
+                    ws.dummy_bf16,
+                    xq_sc,
+                    eps,
+                    B=B,
+                    HAS_SUB2=has_go,
+                    HAS_EXTRA=False,
+                    DO_NORM=True,
+                    WRITE_NORM_BF16=True,
+                    WRITE_NORM_FP8=False,
+                    HAS_NORM2=False,
                     D=H,
                     num_warps=8,
                 )
 
-            # 2C. Fused Attn-Conv Finish + Residual + Post-Attn RMSNorm -> MLP Conv + DenseSwiGLU
-            _dflash_conv2_finish_add_rmsnorm_kernel[(c, B)](
-                ao,
-                ak,
-                lp["attn_conv_base"],
-                res_attn,
-                res_attn,
-                lp["post_norm_w"],
-                h,
-                hn,
-                eps,
-                B=B,
-                HAS_EXTRA=False,
-                DO_NORM=True,
-                D=H,
-                num_warps=8,
-            )
+            # 2D. MLP-Conv + Dense-6144 SwiGLU (+ Final Norm + Pre-Normalized Tail `h_norm` on Layer 4!)
             res_mlp = h
             mk = F.linear(hn, lp["mlp_conv_proj"])
-            _dflash_conv2_prep_steer_quant_fp8_kernel[(c, B)](
+            mlp_gu_grp128 = bool(do_fp8 and lp["mlp_w_gu"].block_fp8)
+            _dflash_conv2_prep_quant_fp8_kernel[(c, B)](
                 hn,
                 mk,
                 lp["mlp_conv_base"],
-                hn,
                 hn_conv,
                 xq_2048,
                 xq_sc,
-                xkv_2048,
-                xkv_sc,
                 B=B,
-                HAS_STEER=False,
                 WRITE_FP8=do_fp8,
                 D=H,
+                GROUP128=mlp_gu_grp128,
                 num_warps=8,
             )
+            use_gu_fp8 = do_fp8 and lp["mlp_w_gu"].use_fp8
             gu_mlp = linear_fp8_or_bf16(
-                hn_conv,
+                hn_conv if not use_gu_fp8 else None,
                 lp["mlp_w_gu"],
-                x_fp8=(xq_2048 if do_fp8 else None),
-                x_scale=(xq_sc if do_fp8 else None),
+                x_fp8=(xq_2048 if use_gu_fp8 else None),
+                x_scale=(xq_sc if use_gu_fp8 else None),
             )
             D_FF = cfg.dense_intermediate_size
+            use_down_fp8 = do_fp8 and lp["mlp_down"].use_fp8
+            mlp_dn_grp128 = bool(use_down_fp8 and lp["mlp_down"].block_fp8)
             mlp_act_fp8 = (
                 ws.xq_fp8.view(-1)[: N_rows * D_FF].view(N_rows, D_FF)
-                if do_fp8
+                if use_down_fp8
                 else ws.dummy_bf16
             )
-            mlp_act_bf = ws.mlp_act_bf[:N_rows] if not do_fp8 else hn_conv
+            mlp_act_bf = ws.mlp_act_bf[:N_rows] if not use_down_fp8 else ws.dummy_bf16
             _swiglu_bf16_or_fp8_kernel[(N_rows,)](
                 gu_mlp,
                 mlp_act_bf,
                 mlp_act_fp8,
                 xq_sc,
-                WRITE_FP8=do_fp8,
+                WRITE_FP8=use_down_fp8,
                 D_FF=D_FF,
                 BLOCK_FF=2048,
+                GROUP128=mlp_dn_grp128,
                 num_warps=8,
             )
             mo = linear_fp8_or_bf16(
-                mlp_act_bf if not do_fp8 else None,
+                mlp_act_bf if not use_down_fp8 else None,
                 lp["mlp_down"],
-                x_fp8=(mlp_act_fp8 if do_fp8 else None),
-                x_scale=(xq_sc if do_fp8 else None),
+                x_fp8=(mlp_act_fp8 if use_down_fp8 else None),
+                x_scale=(xq_sc if use_down_fp8 else None),
             ).view(c, B, H)
 
             is_last_layer = li == (cfg.num_hidden_layers - 1)
-            has_bridge_hop = cfg.enable_qsp_bridge and (not is_last_layer)
-            if has_bridge_hop:
+            is_post_mlp_hop = (
+                cfg.enable_qsp_bridge
+                and cfg.qsp_inject_pos == "post_mlp"
+                and (li in self.layer_to_hop)
+            )
+            if is_post_mlp_hop:
+                hop_idx = self.layer_to_hop[li]
+                hv = self.qsp_hops[hop_idx]
+                q_grp128_p = bool(do_fp8 and hv["w_q_spine"].block_fp8)
+                rg_grp128_p = bool(do_fp8 and hv["w_read_gd"].block_fp8)
                 _dflash_conv2_finish_add_rmsnorm_kernel[(c, B)](
                     mo,
+                    ws.dummy_bf16,
                     mk,
                     lp["mlp_conv_base"],
                     res_mlp,
                     res_mlp,
-                    self.final_norm_w,
+                    hv["state_norm_w"],
                     h,
-                    hn,
+                    ws.qsp_hn7[:c] if not do_fp8 else ws.dummy_bf16,
+                    xq_2048,
+                    xq_sc,
+                    hv["read_norm_w"],
+                    ws.qsp_hq_n[:N_snd],
+                    ws.qsp_snd_fp8[:N_snd] if do_fp8 else ws.dummy_bf16,
+                    ws.qsp_snd_sc,
                     eps,
                     B=B,
+                    HAS_SUB2=False,
                     HAS_EXTRA=False,
-                    DO_NORM=False,
+                    DO_NORM=True,
+                    WRITE_NORM_BF16=(not do_fp8),
+                    WRITE_NORM_FP8=do_fp8,
+                    HAS_NORM2=True,
+                    B_NORM2=S_snd,
+                    NORM2_ON_PRIMARY_OUT=False,
+                    WRITE_NORM2_FP8=do_fp8,
+                    WRITE_NORM2_AMAX=False,
+                    NORM1_GROUP128=q_grp128_p,
+                    NORM2_GROUP128=rg_grp128_p,
                     D=H,
                     num_warps=8,
                 )
+                next_norm_w = (
+                    self.final_norm_w
+                    if is_last_layer
+                    else self.layers_pack[li + 1]["in_norm_w"]
+                )
+                ctx_next_arg = (
+                    all_ctx_deltas[li + 1]
+                    if (has_ctx and not is_last_layer and all_ctx_deltas is not None)
+                    else ws.dummy_bf16
+                )
+                self._run_minimal_spine_hop(
+                    hop_idx=hop_idx,
+                    c=c,
+                    raw_e_a=raw_e_a,
+                    valid_prev=valid_prev,
+                    h=h,
+                    hn=hn,
+                    post_norm_w=next_norm_w,
+                    has_ctx_next=(has_ctx and not is_last_layer),
+                    ctx_next=ctx_next_arg,
+                    ws=ws,
+                    xq_2048=xq_2048,
+                    xq_sc=xq_sc,
+                )
+                if is_last_layer:
+                    _rmsnorm_bf16_and_fp8_kernel[(N_rows,)](
+                        hn,
+                        self.tail_hn_w,
+                        ws.tail_hn_pre[:c],
+                        ws.dummy_bf16,
+                        xq_sc,
+                        H,
+                        eps,
+                        WRITE_BF16=True,
+                        WRITE_FP8=False,
+                        D=H,
+                        num_warps=8,
+                    )
+                    if do_fp8:
+                        ws.tail_hn_amax[:c].copy_(
+                            ws.tail_hn_pre[:c].float().abs().amax(dim=-1)
+                        )
             elif not is_last_layer:
+                ctx_next_arg = (
+                    all_ctx_deltas[li + 1]
+                    if (has_ctx and all_ctx_deltas is not None)
+                    else ws.dummy_bf16
+                )
                 _dflash_conv2_finish_add_rmsnorm_kernel[(c, B)](
                     mo,
+                    ws.dummy_bf16,
                     mk,
                     lp["mlp_conv_base"],
                     res_mlp,
-                    all_ctx_deltas[li + 1],
+                    ctx_next_arg,
                     self.layers_pack[li + 1]["in_norm_w"],
                     h,
                     hn,
+                    ws.dummy_bf16,
+                    xq_sc,
+                    self.final_norm_w,
+                    ws.dummy_bf16,
+                    ws.dummy_bf16,
+                    xq_sc,
                     eps,
                     B=B,
-                    HAS_EXTRA=True,
+                    HAS_SUB2=False,
+                    HAS_EXTRA=has_ctx,
                     DO_NORM=True,
+                    WRITE_NORM_BF16=True,
+                    WRITE_NORM_FP8=False,
+                    HAS_NORM2=False,
                     D=H,
                     num_warps=8,
                 )
             else:
+                # Final layer: fuse `h_raw = final_norm(h)` + rowwise `h_raw` FP8 quant + `tail_hn_pre = tail_h_norm(h_raw)`!
+                lm_grp128 = bool(do_fp8 and self.lm_head_pack.block_fp8)
+                tail_gu_grp128 = bool(do_fp8 and self.tail_w_gu.block_fp8)
                 _dflash_conv2_finish_add_rmsnorm_kernel[(c, B)](
                     mo,
+                    ws.dummy_bf16,
                     mk,
                     lp["mlp_conv_base"],
                     res_mlp,
@@ -1594,251 +1972,162 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     self.final_norm_w,
                     h,
                     hn,
+                    xq_2048,
+                    xq_sc,
+                    self.tail_hn_w,
+                    ws.tail_hn_pre[:c],
+                    ws.dummy_bf16,
+                    ws.tail_hn_amax[:c],
                     eps,
                     B=B,
+                    HAS_SUB2=False,
                     HAS_EXTRA=False,
                     DO_NORM=True,
+                    WRITE_NORM_BF16=True,
+                    WRITE_NORM_FP8=do_fp8,
+                    HAS_NORM2=True,
+                    B_NORM2=B,
+                    NORM2_ON_PRIMARY_OUT=True,
+                    WRITE_NORM2_FP8=False,
+                    WRITE_NORM2_AMAX=(do_fp8 and not tail_gu_grp128),
+                    NORM1_GROUP128=lm_grp128,
                     D=H,
                     num_warps=8,
                 )
-
-            # 2D. Inter-Layer QSP-Bridge Hop (`L0->L1 .. L3->L4`)
-            if has_bridge_hop:
-                hv = self.qsp_hops[li]
-                S_snd = B - 1
-                N_snd = c * S_snd
-                hq_n = ws.qsp_hq_n[:N_snd]
-                snd_fp8 = (
-                    ws.xq_fp8.view(-1)[: N_snd * H].view(N_snd, H)
-                    if do_fp8
-                    else ws.dummy_bf16
-                )
-                snd_sc = ws.xq_sc[:N_snd]
-                _rmsnorm_bf16_and_fp8_kernel[(N_snd,)](
-                    h,
-                    hv["read_norm_w"],
-                    hq_n,
-                    snd_fp8,
-                    snd_sc,
-                    H,
-                    eps,
-                    WRITE_BF16=True,
-                    WRITE_FP8=do_fp8,
-                    D=H,
-                    B_SRC=B,
-                    B_DST=S_snd,
-                    num_warps=8,
-                )
-                gd_qsp = linear_fp8_or_bf16(
-                    hq_n,
-                    hv["w_read_gd"],
-                    x_fp8=(snd_fp8 if do_fp8 else None),
-                    x_scale=(snd_sc if do_fp8 else None),
-                )
-                v_act = ws.qsp_vact[:N_snd]
-                _swiglu_bf16_or_fp8_kernel[(N_snd,)](
-                    gd_qsp,
-                    v_act,
-                    ws.dummy_bf16,
-                    snd_sc,
-                    WRITE_FP8=False,
-                    D_FF=cfg.qsp_translator_rank,
-                    BLOCK_FF=512,
-                    num_warps=4,
-                )
-                h_q = hq_n + F.linear(v_act, hv["read_up_w"])
-
-                logits_core = linear_fp8_or_bf16(
-                    h_q,
-                    self.lm_core_pack,
-                    scratch_fp8=ws.scratch_fp8,
-                    scratch_scale=ws.scratch_sc,
-                )
-                K_dyn = cfg.qsp_top_clusters * cfg.qsp_cluster_cap
-                c_logits = linear_fp8_or_bf16(
-                    h_q,
-                    hv["router_w"],
-                    scratch_fp8=ws.scratch_fp8,
-                    scratch_scale=ws.scratch_sc,
-                )
-                top_c = c_logits.topk(cfg.qsp_top_clusters, dim=-1).indices
-                dyn_ids = self.cluster_token_ids[top_c].contiguous().view(N_snd, K_dyn)
-                dyn_nov = self.cluster_is_novel[top_c].contiguous().view(N_snd, K_dyn)
-
-                logits_dyn = ws.qsp_logits_dyn[:N_snd, :K_dyn]
-                use_fp8_lm = self.lm_head_pack.use_fp8
-                lm_bf_arg = ws.dummy_bf16 if use_fp8_lm else self.lm_head_bf16
-                lm_fp8_arg = (
-                    self.lm_head_pack.w_fp8_row if use_fp8_lm else ws.dummy_bf16
-                )
-                lm_sc_arg = self.lm_head_pack.scale_1d if use_fp8_lm else ws.dummy_f32
-                _gather_dot_2d_fp8_or_bf16_kernel[(N_snd, triton.cdiv(K_dyn, 16))](
-                    h_q,
-                    h_q,
-                    lm_bf_arg,
-                    lm_fp8_arg,
-                    lm_sc_arg,
-                    dyn_ids,
-                    dyn_nov,
-                    logits_dyn,
-                    ws.tmax_val,
-                    ws.tmax_tok,
-                    cfg.vocab_size,
-                    K_dyn,
-                    1,
-                    h_q.stride(0),
-                    dyn_ids.stride(0),
-                    dyn_nov.stride(0),
-                    -1.0e9,
-                    USE_FP8_W=use_fp8_lm,
-                    HAS_MASK=True,
-                    WRITE_TILEMAX=False,
-                    HAS_X2=False,
-                    D=H,
-                    BLOCK_K=16,
-                    BLOCK_D=128,
-                    num_warps=4,
-                )
-
-                p_core = ws.qsp_p_core[:N_snd]
-                p_dyn = ws.qsp_p_dyn[:N_snd, :K_dyn]
-                _qsp_core_dyn_softmax_kernel[(N_snd,)](
-                    logits_core,
-                    logits_dyn,
-                    p_core,
-                    p_dyn,
-                    hv["beta"],
-                    K_CORE=cfg.qsp_core_k,
-                    K_DYN=K_dyn,
-                    HAS_DYN=True,
-                    BLOCK=1024,
-                    num_warps=8,
-                )
-                e_pred = torch.matmul(p_core, self.emb_core_bf)
-                _weighted_gather_acc_2d_kernel[(N_snd, H // 256)](
-                    p_dyn,
-                    self.embed_w,
-                    dyn_ids,
-                    e_pred,
-                    cfg.vocab_size,
-                    K_dyn,
-                    D=H,
-                    BLOCK_K=64,
-                    BLOCK_D=256,
-                    num_warps=8,
-                )
-
-                e_in_7 = torch.cat(
-                    (raw_e_a.unsqueeze(1), e_pred.view(c, S_snd, H)), dim=1
-                )
-                e_in_last = e_in_7
-
-                en_7 = ws.qsp_en7[:c]
-                hn_7 = ws.qsp_hn7[:c]
-                _rmsnorm_bf16_and_fp8_kernel[(N_rows,)](
-                    e_in_7,
-                    hv["emb_norm_w"],
-                    en_7,
-                    xq_2048,
-                    xq_sc,
-                    H,
-                    eps,
-                    WRITE_BF16=(not do_fp8),
-                    WRITE_FP8=do_fp8,
-                    D=H,
-                    num_warps=8,
-                )
-                en_all = linear_fp8_or_bf16(
-                    en_7 if not do_fp8 else None,
-                    hv["w_en_all"],
-                    x_fp8=(xq_2048 if do_fp8 else None),
-                    x_scale=(xq_sc if do_fp8 else None),
-                ).view(c, B, -1)
-
-                _rmsnorm_bf16_and_fp8_kernel[(N_rows,)](
-                    h,
-                    hv["state_norm_w"],
-                    hn_7,
-                    xq_2048,
-                    xq_sc,
-                    H,
-                    eps,
-                    WRITE_BF16=(not do_fp8),
-                    WRITE_FP8=do_fp8,
-                    D=H,
-                    num_warps=8,
-                )
-                hn_all = linear_fp8_or_bf16(
-                    hn_7 if not do_fp8 else None,
-                    hv["w_hn_all"],
-                    x_fp8=(xq_2048 if do_fp8 else None),
-                    x_scale=(xq_sc if do_fp8 else None),
-                ).view(c, B, 1536)
-
-                u_buf = ws.qsp_u[:c]
-                u_mod = ws.qsp_umod[:c]
-                steer_in = ws.qsp_steer_in[:c]
-                _qsp_spine7_fused_kernel[(c,)](
-                    hn_all,
-                    en_all,
-                    u_buf,
-                    u_buf,
-                    self.qsp_alibi,
-                    hv["gate_bias"],
-                    hv["rec_bias"],
-                    u_mod,
-                    steer_in,
-                    en_all.stride(1),
-                    HAS_UPREV=(li > 0),
-                    HAS_STEER=True,
-                    num_warps=4,
-                )
-                u_spine = u_buf
-
-                wproj_out = linear_fp8_or_bf16(
-                    u_mod,
-                    hv["write_proj"],
-                    scratch_fp8=ws.scratch_fp8,
-                    scratch_scale=ws.scratch_sc,
-                )
-                _qsp_rms_writeback_ctx_rmsnorm_kernel[(c, B)](
-                    h,
-                    wproj_out,
-                    all_ctx_deltas[li + 1],
-                    valid_prev,
-                    self.layers_pack[li + 1]["in_norm_w"],
-                    h,
-                    hn,
-                    hv["write_scale"],
-                    eps,
-                    B=B,
-                    HAS_CTX_NEXT=True,
-                    DO_NORM=True,
-                    D=H,
-                    num_warps=8,
-                )
-
-                q_steer = linear_fp8_or_bf16(
-                    steer_in,
-                    hv["steer_out"],
-                    scratch_fp8=ws.scratch_fp8,
-                    scratch_scale=ws.scratch_sc,
-                ).view(c, B, H)
 
         h_raw = hn
 
-        # --- 3. Pass-1 Fast LM-Head + 2-Stage Triton Top-K Candidate Shortlist ---
+        # --- 3. Pass-1 Fast LM-Head (Consumes Pre-Quantized `xq_2048, xq_sc`) + 2-Stage Triton Top-K ---
         K_cand = (
             int(pass1_topk_override) if pass1_topk_override is not None else ws.k_cand
         )
+        use_fp8_lm = (
+            do_fp8
+            and self.lm_head_pack.use_fp8
+            and not (
+                cfg.enable_qsp_bridge
+                and cfg.qsp_inject_pos == "post_mlp"
+                and ((cfg.num_hidden_layers - 1) in self.layer_to_hop)
+            )
+        )
+        cur_tok = ws.cur_tok[:c]
+        cur_tok.copy_(anc_tok)
+        out_toks = ws.out_toks[:c]
+        hn_pre = ws.tail_hn_pre[:c]
+        hn_amax = ws.tail_hn_amax[:c]
+        if self._vocab_group is not None:
+            h_raw, hn_pre, xq_2048, xq_sc, hn_amax = pt.sync_projection_inputs(
+                self._vocab_group, h_raw, hn_pre, xq_2048, xq_sc[:N_rows], hn_amax
+            )
+        cat_bf = ws.tail_cat_bf16[:c] if not do_fp8 else ws.dummy_bf16
+        cat_fp8 = ws.tail_cat_fp8[:c] if do_fp8 else ws.dummy_bf16
+        cat_sc = ws.tail_cat_sc
+        sw_bf = ws.tail_swiglu_bf16[:c] if not do_fp8 else ws.dummy_bf16
+        sw_fp8 = ws.tail_swiglu_fp8[:c] if do_fp8 else ws.dummy_bf16
+        sw_sc = ws.tail_swiglu_sc
+        m_buf = ws.tail_m[:c]
+        mn_bf = ws.tail_mn_bf16[:c] if not do_fp8 else ws.dummy_bf16
+        mn_fp8 = ws.tail_mn_fp8[:c] if do_fp8 else ws.dummy_bf16
+        mn_sc = ws.tail_mn_sc
+        ao_bf = ws.tail_ao_bf16[:c] if not do_fp8 else ws.dummy_bf16
+        ao_fp8 = ws.tail_ao_fp8[:c] if do_fp8 else ws.dummy_bf16
+        ao_sc = ws.tail_ao_sc
+        k_t = ws.tail_k[:c]
+        v_t = ws.tail_v[:c]
+        n_tiles = (K_cand + 15) // 16
+        pad_tiles = triton.next_power_of_2(max(n_tiles, 16))
+        cand_sc = ws.cand_scores.view(-1)[: c * K_cand].view(c, K_cand)
+        tmax_v = ws.tmax_val.view(-1)[: c * n_tiles].view(c, n_tiles)
+        tmax_i = ws.tmax_tok.view(-1)[: c * n_tiles].view(c, n_tiles)
+
+        use_fp8_w_lm = self.lm_head_pack.use_fp8
+        lm_bf_arg = ws.dummy_bf16 if use_fp8_w_lm else self.lm_head_bf16
+        lm_fp8_arg = self.lm_head_pack.w_fp8_row if use_fp8_w_lm else ws.dummy_bf16
+        lm_sc_arg = self.lm_head_pack.scale_1d if use_fp8_w_lm else ws.dummy_f32
+        min_ps_eff = min_ps if min_ps is not None else ws.zeros_min_p[:c]
+        use_self_attn = cfg.tail_use_self_attn and (self.tail_w_qkv is not None)
+
+        tail_gu_grp128 = bool(do_fp8 and self.tail_w_gu.block_fp8)
+        tail_dn_grp128 = bool(do_fp8 and self.tail_down.block_fp8)
+        tail_qkv_grp128 = bool(
+            do_fp8 and self.tail_w_qkv is not None and self.tail_w_qkv.block_fp8
+        )
+        tail_o_grp128 = bool(
+            do_fp8 and self.tail_pfx_o is not None and self.tail_pfx_o.block_fp8
+        )
+
+        def project_tail(s, cur_tok):
+            _tail_single_e_prep_fp8_kernel[(c,)](
+                cur_tok,
+                hn_pre,
+                hn_amax,
+                self.embed_w,
+                self.tail_en_w,
+                cat_bf,
+                cat_fp8,
+                cat_sc,
+                cfg.vocab_size,
+                s,
+                eps,
+                B_MAX=B,
+                WRITE_FP8=do_fp8,
+                D=H,
+                GROUP128=tail_gu_grp128,
+                num_warps=8,
+            )
+            gu_t = linear_fp8_or_bf16(
+                cat_bf if not do_fp8 else None,
+                self.tail_w_gu,
+                x_fp8=(cat_fp8 if do_fp8 else None),
+                x_scale=(cat_sc if do_fp8 else None),
+            )
+            if strategy != "stock":
+                pt.swiglu(self, gu_t, sw_fp8, sw_sc)
+            else:
+                _swiglu_bf16_or_fp8_kernel[(c,)](
+                    gu_t,
+                    sw_bf,
+                    sw_fp8,
+                    sw_sc,
+                    WRITE_FP8=do_fp8,
+                    D_FF=cfg.tail_intermediate_size,
+                    BLOCK_FF=2048,
+                    GROUP128=tail_dn_grp128,
+                    num_warps=8,
+                )
+            sw_delta = linear_fp8_or_bf16(
+                sw_bf if not do_fp8 else None,
+                self.tail_down,
+                x_fp8=(sw_fp8 if do_fp8 else None),
+                x_scale=(sw_sc if do_fp8 else None),
+            )
+
+            return sw_delta
+
+        strategy = self._tail_path
+
+        stream = self._proposal_stream
+        # The anchor token is already known. Its correction can be computed
+        # alongside the full LM projection and shortlist. Capture the fork
+        # and join in the graph; eager callers stay on their own stream.
+        if stream is not None and torch.cuda.is_current_stream_capturing():
+            main = torch.cuda.current_stream(self.device)
+            stream.wait_stream(main)
+            with torch.cuda.stream(stream):
+                first_delta = project_tail(0, cur_tok)
+        else:
+            stream = None
+
         p1_logits = linear_fp8_or_bf16(
-            h_raw,
-            self.lm_head_pack,
-            scratch_fp8=ws.scratch_fp8,
-            scratch_scale=ws.scratch_sc,
-        ).view(N_rows, cfg.vocab_size)
-        p1_cand_ids = triton_fast_vocab_topk(
-            p1_logits, K_cand, ws.stage1_vals, ws.stage1_ids, num_proposals=B
+            h_raw if not use_fp8_lm else None,
+            self._pass1_shard or self.lm_head_pack,
+            x_fp8=(xq_2048 if use_fp8_lm else None),
+            x_scale=(xq_sc if use_fp8_lm else None),
+            scratch_fp8=(None if use_fp8_lm else ws.scratch_fp8),
+            scratch_scale=(None if use_fp8_lm else ws.scratch_sc),
+        ).view(N_rows, -1)
+        p1_cand_ids = pt.shortlist(
+            self, p1_logits, K_cand, ws.stage1_vals, ws.stage1_ids
         )
 
         is_stoch = sampling_mode == "stochastic"
@@ -1849,188 +2138,78 @@ class Qwen4DSpine2DraftModel(nn.Module):
         if is_stoch:
             cand_ids_view.copy_(p1_cand_ids.transpose(0, 1))
 
-        # --- 4. L2-Resident `CausalTailCorrector` 7-Step Walk ---
-        cur_tok = ws.cur_tok[:c]
-        cur_tok.copy_(anc_tok)
-        out_toks = ws.out_toks[:c]
-        cat_bf = ws.tail_cat_bf16[:c]
-        cat_fp8 = ws.tail_cat_fp8[:c] if do_fp8 else ws.dummy_bf16
-        cat_sc = ws.tail_cat_sc[:c]
-        ew_max = ws.tail_ew_max[:c]
-        innov_b = ws.tail_innov[:c]
-        sw_bf = ws.tail_swiglu_bf16[:c]
-        sw_fp8 = ws.tail_swiglu_fp8[:c] if do_fp8 else ws.dummy_bf16
-        sw_sc = ws.tail_swiglu_sc[:c]
-        m_buf = ws.tail_m[:c]
-        mn_bf = ws.tail_mn_bf16[:c]
-        mn_fp8 = ws.tail_mn_fp8[:c] if do_fp8 else ws.dummy_bf16
-        mn_sc = ws.tail_mn_sc[:c]
-        ao_t = ws.tail_ao[:c]
-        k_t = ws.tail_k[:c]
-        v_t = ws.tail_v[:c]
-        n_tiles = (K_cand + 15) // 16
-        pad_tiles = triton.next_power_of_2(max(n_tiles, 16))
-        cand_sc = ws.cand_scores.view(-1)[: c * K_cand].view(c, K_cand)
-        tmax_v = ws.tmax_val.view(-1)[: c * n_tiles].view(c, n_tiles)
-        tmax_i = ws.tmax_tok.view(-1)[: c * n_tiles].view(c, n_tiles)
-
-        use_fp8_lm = self.lm_head_pack.use_fp8
-        lm_bf_arg = ws.dummy_bf16 if use_fp8_lm else self.lm_head_bf16
-        lm_fp8_arg = self.lm_head_pack.w_fp8_row if use_fp8_lm else ws.dummy_bf16
-        lm_sc_arg = self.lm_head_pack.scale_1d if use_fp8_lm else ws.dummy_f32
-        use_innov = (u_spine is not None) and (e_in_last is not None)
-        min_ps_eff = min_ps if min_ps is not None else ws.zeros_min_p[:c]
-
+        # --- 4. Pre-Normalized Single-Vocab `E` L2-Resident `CausalTailCorrector` 7-Step Walk ---
+        # Both the shortlist and the first correction are needed from here on.
+        if stream is not None:
+            main.wait_stream(stream)
         for s in range(B):
             hs_slice = h_raw[:, s, :]
-            if not use_innov:
-                _tail_noinnov_norm_cat_fp8_kernel[(c,)](
-                    cur_tok,
-                    hs_slice,
-                    self.embed_w,
-                    lm_bf_arg,
-                    lm_fp8_arg,
-                    lm_sc_arg,
-                    self.tail_hn_w,
-                    self.tail_en_w,
-                    self.tail_ln_w,
-                    cat_bf,
-                    cat_fp8,
-                    cat_sc,
-                    cfg.vocab_size,
-                    hs_slice.stride(0),
-                    eps,
-                    USE_FP8_LM=use_fp8_lm,
-                    WRITE_FP8=do_fp8,
-                    D=H,
-                    num_warps=8,
-                )
-                h_base_s = hs_slice
+            if s == 0 and stream is not None:
+                sw_delta = first_delta
             else:
-                eh_slice = e_in_last[:, s, :]
-                u_slice = u_spine[:, s, :]
-                _tail_innov_prep_kernel[(c,)](
-                    cur_tok,
-                    eh_slice,
-                    u_slice,
-                    self.embed_w,
-                    lm_bf_arg,
-                    lm_fp8_arg,
-                    lm_sc_arg,
-                    self.tail_en_w,
-                    self.tail_ln_w,
-                    self.innov_norm_w,
-                    self.spine_norm_w,
-                    cat_bf,
-                    ew_max,
-                    innov_b,
-                    cfg.vocab_size,
-                    eh_slice.stride(0),
-                    u_slice.stride(0),
-                    eps,
-                    USE_FP8_LM=use_fp8_lm,
-                    D=H,
-                    DS=cfg.qsp_spine_dim,
-                    num_warps=8,
+                sw_delta = project_tail(s, cur_tok)
+
+            if use_self_attn:
+                assert (
+                    self.tail_pfx_norm_w is not None
+                    and self.tail_w_qkv is not None
+                    and self.tail_pfx_o is not None
+                    and self.tail_alibi is not None
                 )
-                in_lat = F.silu(
-                    linear_fp8_or_bf16(
-                        innov_b,
-                        self.innov_down,
-                        scratch_fp8=ws.scratch_fp8,
-                        scratch_scale=ws.scratch_sc,
-                    ).float()
-                ).to(torch.bfloat16)
-                in_delta = linear_fp8_or_bf16(
-                    in_lat,
-                    self.innov_up,
-                    scratch_fp8=ws.scratch_fp8,
-                    scratch_scale=ws.scratch_sc,
-                )
-                _tail_innov_finish_cat_fp8_kernel[(c,)](
+                _add_and_rmsnorm_fp8_kernel[(c,)](
                     hs_slice,
-                    in_delta,
-                    self.tail_hn_w,
-                    cat_bf,
-                    ew_max,
+                    sw_delta,
+                    self.tail_pfx_norm_w,
                     m_buf,
-                    cat_fp8,
-                    cat_sc,
+                    mn_bf,
+                    mn_fp8,
+                    mn_sc,
                     hs_slice.stride(0),
+                    sw_delta.stride(0),
                     eps,
                     WRITE_FP8=do_fp8,
                     D=H,
+                    GROUP128=tail_qkv_grp128,
                     num_warps=8,
                 )
-                h_base_s = m_buf
-
-            gu_t = linear_fp8_or_bf16(
-                cat_bf if not do_fp8 else None,
-                self.tail_w_gu,
-                x_fp8=(cat_fp8 if do_fp8 else None),
-                x_scale=(cat_sc if do_fp8 else None),
-            )
-            _swiglu_bf16_or_fp8_kernel[(c,)](
-                gu_t,
-                sw_bf,
-                sw_fp8,
-                sw_sc,
-                WRITE_FP8=do_fp8,
-                D_FF=cfg.tail_intermediate_size,
-                BLOCK_FF=2048,
-                num_warps=8,
-            )
-            sw_delta = linear_fp8_or_bf16(
-                sw_bf if not do_fp8 else None,
-                self.tail_down,
-                x_fp8=(sw_fp8 if do_fp8 else None),
-                x_scale=(sw_sc if do_fp8 else None),
-            )
-
-            _add_and_rmsnorm_fp8_kernel[(c,)](
-                h_base_s,
-                sw_delta,
-                self.tail_pfx_norm_w,
-                m_buf,
-                mn_bf,
-                mn_fp8,
-                mn_sc,
-                h_base_s.stride(0),
-                sw_delta.stride(0),
-                eps,
-                WRITE_FP8=do_fp8,
-                D=H,
-                num_warps=8,
-            )
-            qkv_t = linear_fp8_or_bf16(
-                mn_bf if not do_fp8 else None,
-                self.tail_w_qkv,
-                x_fp8=(mn_fp8 if do_fp8 else None),
-                x_scale=(mn_sc if do_fp8 else None),
-            )
-            _pfx7_kv_store_and_attn_kernel[(c, cfg.tail_num_heads)](
-                qkv_t,
-                k_t,
-                v_t,
-                self.tail_alibi,
-                ao_t,
-                STEP_S=s,
-                NH=cfg.tail_num_heads,
-                B_MAX=B,
-                HD=H // cfg.tail_num_heads,
-                num_warps=4,
-            )
-            pfx_delta = linear_fp8_or_bf16(
-                ao_t,
-                self.tail_pfx_o,
-                scratch_fp8=ws.scratch_fp8,
-                scratch_scale=ws.scratch_sc,
-            )
+                qkv_t = linear_fp8_or_bf16(
+                    mn_bf if not do_fp8 else None,
+                    self.tail_w_qkv,
+                    x_fp8=(mn_fp8 if do_fp8 else None),
+                    x_scale=(mn_sc if do_fp8 else None),
+                )
+                _pfx7_kv_store_attn_fp8_kernel[(c,)](
+                    qkv_t,
+                    k_t,
+                    v_t,
+                    self.tail_alibi,
+                    ao_bf,
+                    ao_fp8,
+                    ao_sc,
+                    STEP_S=s,
+                    NH=cfg.tail_num_heads,
+                    B_MAX=B,
+                    HD=H // cfg.tail_num_heads,
+                    WRITE_FP8=do_fp8,
+                    GROUP128=tail_o_grp128,
+                    num_warps=8,
+                )
+                pfx_delta = linear_fp8_or_bf16(
+                    ao_bf if not do_fp8 else None,
+                    self.tail_pfx_o,
+                    x_fp8=(ao_fp8 if do_fp8 else None),
+                    x_scale=(ao_sc if do_fp8 else None),
+                )
+                x1_arg = m_buf
+                x2_arg = pfx_delta
+            else:
+                x1_arg = hs_slice
+                x2_arg = sw_delta
 
             c_ids_s = p1_cand_ids[s]
             _gather_dot_2d_fp8_or_bf16_kernel[(c, n_tiles)](
-                m_buf,
-                pfx_delta,
+                x1_arg,
+                x2_arg,
                 lm_bf_arg,
                 lm_fp8_arg,
                 lm_sc_arg,
@@ -2042,13 +2221,14 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 cfg.vocab_size,
                 K_cand,
                 n_tiles,
-                m_buf.stride(0),
+                x1_arg.stride(0),
                 c_ids_s.stride(0),
                 c_ids_s.stride(0),
                 -1.0e30,
-                USE_FP8_W=use_fp8_lm,
+                USE_FP8_W=use_fp8_w_lm,
                 HAS_MASK=False,
                 WRITE_TILEMAX=(not is_stoch),
+                PACKED_VOCAB=(self._vocab_path == "packed"),
                 HAS_X2=True,
                 D=H,
                 BLOCK_K=16,
