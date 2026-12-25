@@ -22,7 +22,7 @@ modeled during parallel drafting.
 
 ## News
 
-- **[2026-12]** 📄 Released the [DSpine2 Technical Report](asset/dspine2.pdf) and draft weights for [Qwen4-35B-A3B](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) and [DeepSeek-V4.1-Flash](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-DSpine2-b8).
+- **[2026-12]** 📄 Released the [DSpine2 Technical Report](asset/dspine2.pdf) and draft weights for [Qwen4-35B-A3B](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) and [DeepSeek-V4.1-Flash](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8).
 - **[2026-12]** 🎉 Our paper has been accepted to ICLR 2027.
 - **[2026-12]** Migrated to SGLang 1.0.0 and added GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Qwen4-35B-A3B DSpine2 inference.
 - **[2026-12]** DSpine is now natively supported in [SGLang](https://github.com/sgl-project/sglang/pull/47359).
@@ -40,8 +40,8 @@ modeled during parallel drafting.
 | --- | --- |
 | `Qwen3-8B` | [tencent/Qwen3-8B-DSpine-b16](https://huggingface.co/tencent/Qwen3-8B-DSpine-b16) |
 | `Qwen3.8-27B` | [tencent/Qwen3.8-27B-DSpine-b16](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16) |
-| `Qwen4-35B-A3B` | [tencent/Qwen4-35B-A3B-DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) |
-| `DeepSeek-V4.1-Flash` | [tencent/DeepSeek-V4.1-Flash-DSpine2-b8](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-DSpine2-b8) |
+| `Qwen4-35B-A3B` | [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) |
+| `DeepSeek-V4.1-Flash` | [tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8) |
 | `GLM-5.3-Flash` | [tencent/GLM-5.3-Flash-DSpine2](https://huggingface.co/tencent/GLM-5.3-Flash-DSpine2-b8) |
 
 ## Results
@@ -134,7 +134,7 @@ sglang serve \
 sglang serve \
   --model-path /path/to/Qwen4-35B-A3B-FP8 \
   --speculative-algorithm DSPINE2 \
-  --speculative-draft-model-path tencent/Qwen4-35B-A3B-DSpine2 \
+  --speculative-draft-model-path tencent/Qwen4-35B-A3B-DSpine2-b8 \
   --speculative-draft-model-quantization unquant \
   --speculative-num-draft-tokens 8 \
   --tp-size 1 \
@@ -157,7 +157,7 @@ sglang serve \
 sglang serve \
   --model-path /path/to/DeepSeek-V4.1-Flash \
   --speculative-algorithm DSPINE \
-  --speculative-draft-model-path tencent/DeepSeek-V4.1-Flash-DSpine2-b8 \
+  --speculative-draft-model-path tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8 \
   --speculative-num-draft-tokens 9 \
   --tp-size 8 \
   --ep-size 8 \
@@ -212,8 +212,8 @@ and [DSpine online training example](https://github.com/sgl-project/SpecForge/pu
 - [x] Training code for DSpine
 - [x] Qwen3.8-27B inference
 - [x] [Qwen3.8-27B draft weight release](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)
-- [x] [Qwen4-35B-A3B DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2) inference on SGLang 1.0.0
-- [x] [DeepSeek-V4.1-Flash DSpine2](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-DSpine2-b8) (`MXFP4 + FP8`) inference on SGLang 1.0.0
+- [x] [Qwen4-35B-A3B DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) inference on SGLang 1.0.0
+- [x] [DeepSeek-V4.1-Flash DSpine2](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8) (`MXFP4 + FP8`) inference on SGLang 1.0.0
 - [x] GLM-5.3-Flash DSpine2 inference on SGLang 1.0.0
 
 ## Acknowledgements
