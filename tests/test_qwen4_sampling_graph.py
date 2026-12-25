@@ -187,3 +187,70 @@ def test_unrelated_replay_errors_propagate(sampler, monkeypatch):
     with pytest.raises(RuntimeError, match="illegal memory access"):
         sampler(**inputs, rng=rng)
     fail.assert_called_once()
+
+
+@torch.inference_mode()
+def test_torch_graph_is_specialized_by_batch_k(sampler):
+    eager_rng = torch.Generator(device="cuda").manual_seed(182)
+    graph_rng = torch.Generator(device="cuda").manual_seed(182)
+    for k in (2, 20, 2):
+        inputs = _inputs(2, torch.float32, k)
+        inputs["_torch_backend"] = True
+        inputs["target_logits"][:, :96] = 3.0
+        _check(sampler, inputs, eager_rng, graph_rng)
+    assert len(sampler.cache) == 2
+
+
+@pytest.mark.parametrize("k", [2, 20, 65, 513, -1])
+@torch.inference_mode()
+def test_pytorch_rejection_keeps_native_k_and_ties(sampler, k):
+    from sglang_dspine.qwen4.tail_and_commit import lossless_sparse_rejection_sample
+    from sglang_dspine.qwen4.torch_filter import dense_torch
+
+    inputs = _inputs(2, torch.float32, k)
+    inputs["target_logits"].fill_(-torch.inf)
+    inputs["target_logits"][:, 2:99] = 4.0
+    inputs["top_ks"][0] = 1
+    inputs["is_greedy"][0] = True
+    expected = dense_torch(
+        inputs["target_logits"][::8],
+        inputs["temps"],
+        inputs["top_ks"],
+        inputs["top_ps"],
+        inputs["min_ps"],
+        max_top_k=k if k > 0 else None,
+    )
+    # All proposals have zero mass, so the next token must follow p.
+    for v in (0.1253, 0.5007, 0.895):
+        coins = (
+            torch.full((2, 7), 0.5, device="cuda"),
+            torch.full((2, 1), v, device="cuda"),
+        )
+        accepted, bonus = lossless_sparse_rejection_sample(
+            **inputs, _torch_backend=True, _coins=coins
+        )
+        assert not accepted.any()
+        assert torch.equal(bonus, (expected.cumsum(-1) > v).int().argmax(-1))
+
+
+@torch.inference_mode()
+def test_min_p_graph_uses_native_order_and_distinct_cache_keys(sampler):
+    eager_rng = torch.Generator(device="cuda").manual_seed(194)
+    graph_rng = torch.Generator(device="cuda").manual_seed(194)
+    args = _inputs(1, torch.float32, top_k=2)
+    args["_joint"] = True
+    args["target_logits"].fill_(-torch.inf)
+    args["target_logits"][:, :3] = args["temps"].new_tensor([0, -0.015625, -0.546875])
+    args["temps"].fill_(1)
+    args["top_ps"].fill_(1)
+    for use_min_p, deterministic in (
+        (False, False),
+        (True, False),
+        (True, True),
+        (False, False),
+    ):
+        args["min_ps"].fill_(0.98449645 if use_min_p else 0.0)
+        args["_need_min_p"] = use_min_p
+        args["_deterministic"] = deterministic
+        _check(sampler, args, eager_rng, graph_rng)
+    assert len(sampler.cache) == 3

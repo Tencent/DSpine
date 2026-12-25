@@ -1,17 +1,19 @@
 """Hardware-Adaptive FP8/BF16 & Triton Operator Suite for Qwen4-DSpine2 (SM80..SM120, TP=1..16).
 
-All kernels are 100% CUDA-Graph safe (zero host-device syncs, static buffer friendly):
+Implements the 3-pillar `Qwen4-DSpine2` operator suite (100% CUDA-Graph safe,
+zero host-device syncs, zero `float8_e4m3fn` allocation when `use_fp8=False`):
   1. `FP8LinearWeight`: Runtime-probed multi-arch W8A8 FP8 E4M3 wrapper (`sglang.kernels.ops.gemm.fp8_scaled_mm`
      / `sgl_kernel.fp8_scaled_mm` with clean SM80/SM86 BF16 fallback) + producer-fused dynamic FP8 quant.
-  2. Fused Entry & Pre-Folded 5-Layer Target Context (`_aux5_rmsnorm_kernel`, `_slot_init_assemble_with_ctx0_kernel`).
+  2. Fused Entry & Pre-Folded 5-Layer Target Context (`_aux5_rmsnorm_kernel`, `_entry_dual_eh_norm_fp8_kernel`,
+     `_slot_init_assemble_with_ctx0_kernel`).
   3. SM-Count & Shared-Memory-Adaptive Split-K (`1..32`) Indirect Paged QSA Flash-GQA supporting:
      - `TP = 1, 2, 4, 8, 16` head sharding (`N_QH`, `N_KVH`, `G_PER_KV`),
      - `NHD` and `HND` paged KV pool layouts,
-     - `BF16`, scaled `FP8` (`k_scale`/`v_scale`), `FP4-E4M3-Block16`, `NVFP4`, and `FP4-MX-Block16` KV pools
-       with zero intermediate KV gather or dequant workspace.
-  4. Tensor-Core CLSM GDN Reader (`_gdn_conv4_silu_l2norm_prep_kernel`, `_gdn_state_wy7_gated_norm_kernel`)
-     supporting `TP = 1..16` sharded Mamba pools (`FP32` or `BF16`) + exact 7x7 nilpotent WY inverse.
-  5. Single-Launch QSP-Bridge 8-Head Causal ALiBi Spine + Recurrent Gate (`_qsp_spine7_fused_kernel`).
+     - `BF16`, scaled `FP8` (`k_scale`/`v_scale`), `FP4-E4M3-Block16`, `NVFP4`, and `FP4-MX-Block16` KV pools.
+  4. Static-Gated Tensor-Core CLSM GDN Reader (`_gdn_conv4_silu_l2norm_prep_kernel`,
+     `_gdn_state_wy7_gated_norm_kernel`) with `base_scale` pre-folded into `out_proj` and residual addition
+     fused directly into `_dflash_conv2_finish_add_rmsnorm_kernel`.
+  5. Pre-MLP Minimal 8-Head Causal ALiBi Spine (`_qsp_spine7_minimal_fp8_kernel`) with direct FP8 output quant.
 """
 
 from __future__ import annotations
@@ -33,6 +35,13 @@ try:
     from sglang.kernels.ops.gemm import fp8_scaled_mm as _sglang_fp8_scaled_mm
 except ImportError:
     _sglang_fp8_scaled_mm = None
+
+try:
+    from sglang.kernels.ops.gemm.fp8_kernel import (
+        w8a8_block_fp8_matmul_triton as _sglang_w8a8_block_triton,
+    )
+except ImportError:
+    _sglang_w8a8_block_triton = None
 
 
 # ============================================================================
@@ -76,6 +85,38 @@ def _quant_per_token_fp8(x2: torch.Tensor, xq: torch.Tensor, xs: torch.Tensor) -
     blk = 2048 if K >= 2048 else triton.next_power_of_2(K)
     _per_token_quant_fp8_triton_kernel[(M,)](
         x2, xq, xs, K=K, BLOCK_K=blk, num_warps=4 if blk <= 1024 else 8
+    )
+
+
+@triton.jit
+def _per_token_group128_quant_fp8_triton_kernel(
+    x_ptr,  # [M, K] bf16 contiguous (K % 128 == 0)
+    xq_ptr,  # [M, K] fp8e4nv contiguous
+    sc_ptr,  # [M, K // 128] fp32 contiguous
+    N_GRP: int,
+):
+    pid_m = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    offs = (pid_m * N_GRP + pid_g) * 128 + tl.arange(0, 128)
+    xf = tl.load(x_ptr + offs).to(tl.float32)
+    sc = tl.maximum(tl.max(tl.abs(xf), axis=0) / 448.0, 1.0e-12)
+    tl.store(sc_ptr + pid_m * N_GRP + pid_g, sc)
+    yq = tl.minimum(tl.maximum(xf / sc, -448.0), 448.0).to(tl.float8e4nv)
+    tl.store(xq_ptr + offs, yq)
+
+
+def _quant_per_token_group128_fp8(
+    x2: torch.Tensor, xq: torch.Tensor, xs: torch.Tensor
+) -> None:
+    if _sgl_kernel is not None and hasattr(
+        _sgl_kernel, "sgl_per_token_group_quant_fp8"
+    ):
+        _sgl_kernel.sgl_per_token_group_quant_fp8(x2, xq, xs, 128, 1e-10, -448.0, 448.0)
+        return
+    M, K = x2.shape
+    n_grp = K // 128
+    _per_token_group128_quant_fp8_triton_kernel[(M, n_grp)](
+        x2, xq, xs, n_grp, num_warps=2
     )
 
 
@@ -124,20 +165,28 @@ def _resolve_fp8_mm_backend(device: torch.device) -> str:
 
 @dataclass
 class FP8LinearWeight:
-    """Holds one contiguous `[N, K]` FP8 tensor whose `.t()` view is col-major `[K, N]`."""
+    """Holds one contiguous `[N, K]` FP8 weight supporting `[128, 128]` blockwise or rowwise W8A8."""
 
     w_fp8_row: Optional[torch.Tensor]  # [N, K] float8_e4m3fn contiguous
     w_fp8_col: Optional[torch.Tensor]  # [K, N] col-major view (stride = (1, K))
-    scale_1d: Optional[torch.Tensor]  # [N] fp32
-    scale_2d: Optional[torch.Tensor]  # [1, N] fp32
+    scale_1d: Optional[torch.Tensor]  # [N] fp32 (rowwise)
+    scale_2d: Optional[torch.Tensor]  # [1, N] fp32 (rowwise)
     w_bf16: Optional[torch.Tensor]  # [N, K] bf16 (kept only when use_fp8=False)
     out_features: int
     in_features: int
     use_fp8: bool
     backend: str = "none"
+    block_fp8: bool = False
+    scale_blk: Optional[torch.Tensor] = None  # [N // 128, K // 128] fp32
 
     @classmethod
-    def from_bf16(cls, w: torch.Tensor, *, use_fp8: bool = True) -> FP8LinearWeight:
+    def from_bf16(
+        cls,
+        w: torch.Tensor,
+        *,
+        use_fp8: bool = True,
+        allow_block128: bool = False,
+    ) -> FP8LinearWeight:
         w_c = w.detach().to(torch.bfloat16).contiguous()
         N, K = w_c.shape
         backend = (
@@ -146,7 +195,23 @@ class FP8LinearWeight:
             else "none"
         )
         if backend == "none":
-            return cls(None, None, None, None, w_c, N, K, False, "none")
+            return cls(None, None, None, None, w_c, N, K, False, "none", False, None)
+        if (
+            allow_block128
+            and _sglang_w8a8_block_triton is not None
+            and (N % 128 == 0)
+            and (K % 128 == 0)
+        ):
+            wb = w_c.float().view(N // 128, 128, K // 128, 128)
+            ws = (wb.abs().amax(dim=(1, 3)) / 448.0).clamp_min(1e-12).contiguous()
+            w_q = (
+                (wb / ws[:, None, :, None])
+                .clamp(-448.0, 448.0)
+                .to(torch.float8_e4m3fn)
+                .view(N, K)
+                .contiguous()
+            )
+            return cls(w_q, w_q.t(), None, None, None, N, K, True, "block128", True, ws)
         sc = (w_c.float().abs().amax(dim=1) / 448.0).clamp_min(1e-12).contiguous()
         w_q = (
             (w_c.float() / sc[:, None])
@@ -154,7 +219,9 @@ class FP8LinearWeight:
             .to(torch.float8_e4m3fn)
             .contiguous()
         )
-        return cls(w_q, w_q.t(), sc, sc.view(1, N), None, N, K, True, backend)
+        return cls(
+            w_q, w_q.t(), sc, sc.view(1, N), None, N, K, True, backend, False, None
+        )
 
 
 def linear_fp8_or_bf16(
@@ -170,16 +237,58 @@ def linear_fp8_or_bf16(
         assert x_bf16 is not None and w.w_bf16 is not None
         return F.linear(x_bf16, w.w_bf16)
 
+    if w.block_fp8:
+        assert (
+            _sglang_w8a8_block_triton is not None
+            and w.w_fp8_row is not None
+            and w.scale_blk is not None
+        )
+        n_grp = w.in_features // 128
+        if x_fp8 is not None and x_scale is not None:
+            orig_shape = x_fp8.shape[:-1]
+            M = x_fp8.numel() // w.in_features
+            xs_blk = x_scale.view(-1)[: M * n_grp].view(M, n_grp)
+            out = _sglang_w8a8_block_triton(
+                x_fp8.view(M, w.in_features),
+                w.w_fp8_row,
+                xs_blk,
+                w.scale_blk,
+                [128, 128],
+                torch.bfloat16,
+            )
+            return out.view(*orig_shape, w.out_features)
+
+        assert x_bf16 is not None
+        orig_shape = x_bf16.shape[:-1]
+        x2 = x_bf16.contiguous().reshape(-1, w.in_features)
+        M = x2.shape[0]
+        xq = (
+            scratch_fp8.view(-1)[: M * w.in_features].view(M, w.in_features)
+            if scratch_fp8 is not None
+            else torch.empty_like(x2, dtype=torch.float8_e4m3fn)
+        )
+        xs = (
+            scratch_scale.view(-1)[: M * n_grp].view(M, n_grp)
+            if scratch_scale is not None
+            else torch.empty((M, n_grp), device=x2.device, dtype=torch.float32)
+        )
+        _quant_per_token_group128_fp8(x2, xq, xs)
+        out = _sglang_w8a8_block_triton(
+            xq, w.w_fp8_row, xs, w.scale_blk, [128, 128], torch.bfloat16
+        )
+        return out.view(*orig_shape, w.out_features)
+
     mm_fn = (
         _sglang_fp8_scaled_mm if w.backend == "sglang" else _sgl_kernel.fp8_scaled_mm
     )
     if x_fp8 is not None and x_scale is not None:
         orig_shape = x_fp8.shape[:-1]
         M = x_fp8.numel() // w.in_features
+        xs_row = x_scale.view(-1)[:M].view(M, 1)
         out = mm_fn(
             x_fp8.view(M, w.in_features),
             w.w_fp8_col,
-            x_scale.view(M, 1),
+            xs_row,
             w.scale_2d,
             torch.bfloat16,
         )
@@ -195,7 +304,7 @@ def linear_fp8_or_bf16(
         else torch.empty_like(x2, dtype=torch.float8_e4m3fn)
     )
     xs = (
-        scratch_scale[:M]
+        scratch_scale.view(-1)[:M].view(M, 1)
         if scratch_scale is not None
         else torch.empty((M, 1), device=x2.device, dtype=torch.float32)
     )
@@ -245,20 +354,17 @@ def _rmsnorm_bf16_and_fp8_kernel(
 
 
 @triton.jit
-def _dflash_conv2_prep_steer_quant_fp8_kernel(
-    hn_ptr,  # [M, B, 2048] bf16 contiguous (post input_layernorm)
+def _dflash_conv2_prep_quant_fp8_kernel(
+    hn_ptr,  # [M, B, 2048] bf16 contiguous (post layernorm)
     c_ptr,  # [M, B, 512] bf16 contiguous (kernel_projection(hn))
     base_ptr,  # [2, 2, 2048] bf16 contiguous
-    steer_ptr,  # [M, B, 2048] bf16 contiguous (used iff HAS_STEER)
     hn_out_ptr,  # [M, B, 2048] bf16 contiguous (conv-prepared hn)
     hq_fp8_ptr,  # [M*B, 2048] fp8 (written iff WRITE_FP8; pass bf16 dummy when False)
     hq_sc_ptr,  # [M*B, 1] fp32
-    hkv_fp8_ptr,  # [M*B, 2048] fp8 (written iff HAS_STEER & WRITE_FP8)
-    hkv_sc_ptr,  # [M*B, 1] fp32
     B: tl.constexpr,
-    HAS_STEER: tl.constexpr,
     WRITE_FP8: tl.constexpr,
     D: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -283,22 +389,15 @@ def _dflash_conv2_prep_steer_quant_fp8_kernel(
 
     if WRITE_FP8:
         hcf = hc_bf.to(tl.float32)
-        if HAS_STEER:
-            stf = tl.load(steer_ptr + row_idx * D + d).to(tl.float32)
-            hqf = (hcf + stf).to(tl.bfloat16).to(tl.float32)
-            hkvf = (hcf + 0.5 * stf).to(tl.bfloat16).to(tl.float32)
-            sc_q = tl.maximum(tl.max(tl.abs(hqf), axis=0) / 448.0, 1.0e-12)
-            sc_kv = tl.maximum(tl.max(tl.abs(hkvf), axis=0) / 448.0, 1.0e-12)
-            tl.store(hq_sc_ptr + row_idx, sc_q)
-            tl.store(hkv_sc_ptr + row_idx, sc_kv)
-            tl.store(
-                hq_fp8_ptr + row_idx * D + d,
-                tl.minimum(tl.maximum(hqf / sc_q, -448.0), 448.0).to(tl.float8e4nv),
-            )
-            tl.store(
-                hkv_fp8_ptr + row_idx * D + d,
-                tl.minimum(tl.maximum(hkvf / sc_kv, -448.0), 448.0).to(tl.float8e4nv),
-            )
+        if GROUP128:
+            N_G: tl.constexpr = D // 128
+            hcf_g = tl.reshape(hcf, [N_G, 128])
+            sc_g = tl.maximum(tl.max(tl.abs(hcf_g), axis=1) / 448.0, 1.0e-12)
+            tl.store(hq_sc_ptr + row_idx * N_G + tl.arange(0, N_G), sc_g)
+            yq_g = tl.reshape(
+                tl.minimum(tl.maximum(hcf_g / sc_g[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv)
+            tl.store(hq_fp8_ptr + row_idx * D + d, yq_g)
         else:
             sc_q = tl.maximum(tl.max(tl.abs(hcf), axis=0) / 448.0, 1.0e-12)
             tl.store(hq_sc_ptr + row_idx, sc_q)
@@ -310,19 +409,36 @@ def _dflash_conv2_prep_steer_quant_fp8_kernel(
 
 @triton.jit
 def _dflash_conv2_finish_add_rmsnorm_kernel(
-    sub_ptr,  # [M, B, 2048] bf16 contiguous (ao or mo)
+    sub_ptr,  # [M, B, D] bf16 contiguous (ao or mo)
+    sub2_ptr,  # [M*B, D] bf16 contiguous (optional static-gated go_scaled added to sub BEFORE conv finish iff HAS_SUB2)
     c_ptr,  # [M, B, 512] bf16 contiguous (from prepare)
-    base_ptr,  # [2, 2, 2048] bf16 contiguous
-    res_ptr,  # [M, B, 2048] bf16 contiguous
-    extra_ptr,  # [M, 2048] bf16 (optional ctx_delta for next layer iff HAS_EXTRA)
-    norm_w_ptr,  # [2048] bf16 (optional next norm weight iff DO_NORM)
-    h_out_ptr,  # [M, B, 2048] bf16 (h = res + conv_finish(sub) [+ extra])
-    norm_out_ptr,  # [M, B, 2048] bf16 (RMSNorm(h_out) iff DO_NORM)
+    base_ptr,  # [2, 2, D] bf16 contiguous
+    res_ptr,  # [M, B, D] bf16 contiguous
+    extra_ptr,  # [M, D] bf16 (optional ctx_delta for next layer iff HAS_EXTRA)
+    norm_w_ptr,  # [D] bf16 (primary RMSNorm weight iff DO_NORM)
+    h_out_ptr,  # [M, B, D] bf16 (h = res + conv_finish(sub [+ sub2]) [+ extra])
+    norm_out_ptr,  # [M, B, D] bf16 (RMSNorm(h_out) written iff DO_NORM & WRITE_NORM_BF16)
+    norm_fp8_ptr,  # [M*B, D] fp8e4nv (written iff DO_NORM & WRITE_NORM_FP8)
+    norm_sc_ptr,  # [M*B, 1] fp32 (written iff DO_NORM & WRITE_NORM_FP8)
+    norm2_w_ptr,  # [D] bf16 (secondary RMSNorm weight: QSP read_norm on slots 0..B-2 or Tail h_norm on slots 0..B-1)
+    norm2_bf16_ptr,  # [M*B_N2, D] bf16 (written iff HAS_NORM2)
+    norm2_fp8_ptr,  # [M*B_N2, D] fp8e4nv (written iff HAS_NORM2 & WRITE_NORM2_FP8)
+    norm2_sc_ptr,  # [M*B_N2, 1] fp32 (written iff HAS_NORM2 & (WRITE_NORM2_FP8 or WRITE_NORM2_AMAX))
     eps: float,
     B: tl.constexpr,
-    HAS_EXTRA: tl.constexpr,
-    DO_NORM: tl.constexpr,
-    D: tl.constexpr,
+    HAS_SUB2: tl.constexpr = False,
+    HAS_EXTRA: tl.constexpr = False,
+    DO_NORM: tl.constexpr = True,
+    WRITE_NORM_BF16: tl.constexpr = True,
+    WRITE_NORM_FP8: tl.constexpr = False,
+    HAS_NORM2: tl.constexpr = False,
+    B_NORM2: tl.constexpr = 7,
+    NORM2_ON_PRIMARY_OUT: tl.constexpr = False,
+    WRITE_NORM2_FP8: tl.constexpr = False,
+    WRITE_NORM2_AMAX: tl.constexpr = False,
+    NORM1_GROUP128: tl.constexpr = False,
+    NORM2_GROUP128: tl.constexpr = False,
+    D: tl.constexpr = 2048,
 ):
     pid_m = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -333,14 +449,18 @@ def _dflash_conv2_finish_add_rmsnorm_kernel(
     c_base = row_idx * 512 + 256
     d0 = tl.load(c_ptr + c_base + g).to(tl.float32)
     b0 = tl.load(base_ptr + 2 * D + d).to(tl.float32)
-    h0 = tl.load(sub_ptr + row_idx * D + d).to(tl.float32)
-    acc = (b0 + d0) * h0
+    s0 = tl.load(sub_ptr + row_idx * D + d)
+    if HAS_SUB2:
+        s0 = (s0 + tl.load(sub2_ptr + row_idx * D + d)).to(tl.bfloat16)
+    acc = (b0 + d0) * s0.to(tl.float32)
 
     if pid_b > 0:
         d1 = tl.load(c_ptr + c_base + 128 + g).to(tl.float32)
         b1 = tl.load(base_ptr + 3 * D + d).to(tl.float32)
-        h1 = tl.load(sub_ptr + (row_idx - 1) * D + d).to(tl.float32)
-        acc += (b1 + d1) * h1
+        s1 = tl.load(sub_ptr + (row_idx - 1) * D + d)
+        if HAS_SUB2:
+            s1 = (s1 + tl.load(sub2_ptr + (row_idx - 1) * D + d)).to(tl.bfloat16)
+        acc += (b1 + d1) * s1.to(tl.float32)
 
     r = tl.load(res_ptr + row_idx * D + d)
     h_sum = (r + acc.to(tl.bfloat16)).to(tl.bfloat16)
@@ -351,9 +471,79 @@ def _dflash_conv2_finish_add_rmsnorm_kernel(
 
     if DO_NORM:
         hf = h_sum.to(tl.float32)
-        nw = tl.load(norm_w_ptr + d).to(tl.float32)
         inv = tl.rsqrt(tl.sum(hf * hf, axis=0) / D + eps)
-        tl.store(norm_out_ptr + row_idx * D + d, (hf * inv * nw).to(tl.bfloat16))
+        nw = tl.load(norm_w_ptr + d).to(tl.float32)
+        y1_bf = (hf * inv * nw).to(tl.bfloat16)
+        if WRITE_NORM_BF16:
+            tl.store(norm_out_ptr + row_idx * D + d, y1_bf)
+        if WRITE_NORM_FP8:
+            y1_f = y1_bf.to(tl.float32)
+            if NORM1_GROUP128:
+                N_G1: tl.constexpr = D // 128
+                y1_g = tl.reshape(y1_f, [N_G1, 128])
+                sc1_g = tl.maximum(tl.max(tl.abs(y1_g), axis=1) / 448.0, 1.0e-12)
+                tl.store(norm_sc_ptr + row_idx * N_G1 + tl.arange(0, N_G1), sc1_g)
+                tl.store(
+                    norm_fp8_ptr + row_idx * D + d,
+                    tl.reshape(
+                        tl.minimum(tl.maximum(y1_g / sc1_g[:, None], -448.0), 448.0),
+                        [D],
+                    ).to(tl.float8e4nv),
+                )
+            else:
+                sc1 = tl.maximum(tl.max(tl.abs(y1_f), axis=0) / 448.0, 1.0e-12)
+                tl.store(norm_sc_ptr + row_idx, sc1)
+                tl.store(
+                    norm_fp8_ptr + row_idx * D + d,
+                    tl.minimum(tl.maximum(y1_f / sc1, -448.0), 448.0).to(tl.float8e4nv),
+                )
+
+        if HAS_NORM2:
+            if pid_b < B_NORM2:
+                dst2 = pid_m * B_NORM2 + pid_b
+                nw2 = tl.load(norm2_w_ptr + d).to(tl.float32)
+                if NORM2_ON_PRIMARY_OUT:
+                    src2_f = y1_bf.to(tl.float32)
+                    inv2 = tl.rsqrt(tl.sum(src2_f * src2_f, axis=0) / D + eps)
+                    y2_bf = (src2_f * inv2 * nw2).to(tl.bfloat16)
+                else:
+                    y2_bf = (hf * inv * nw2).to(tl.bfloat16)
+                tl.store(norm2_bf16_ptr + dst2 * D + d, y2_bf)
+                if WRITE_NORM2_FP8 or WRITE_NORM2_AMAX:
+                    y2_f = y2_bf.to(tl.float32)
+                    if WRITE_NORM2_AMAX:
+                        amax2 = tl.max(tl.abs(y2_f), axis=0)
+                        tl.store(norm2_sc_ptr + dst2, amax2)
+                    if WRITE_NORM2_FP8:
+                        if NORM2_GROUP128:
+                            N_G2: tl.constexpr = D // 128
+                            y2_g = tl.reshape(y2_f, [N_G2, 128])
+                            sc2_g = tl.maximum(
+                                tl.max(tl.abs(y2_g), axis=1) / 448.0, 1.0e-12
+                            )
+                            tl.store(
+                                norm2_sc_ptr + dst2 * N_G2 + tl.arange(0, N_G2), sc2_g
+                            )
+                            tl.store(
+                                norm2_fp8_ptr + dst2 * D + d,
+                                tl.reshape(
+                                    tl.minimum(
+                                        tl.maximum(y2_g / sc2_g[:, None], -448.0),
+                                        448.0,
+                                    ),
+                                    [D],
+                                ).to(tl.float8e4nv),
+                            )
+                        else:
+                            amax2_r = tl.max(tl.abs(y2_f), axis=0)
+                            sc2 = tl.maximum(amax2_r / 448.0, 1.0e-12)
+                            tl.store(norm2_sc_ptr + dst2, sc2)
+                            tl.store(
+                                norm2_fp8_ptr + dst2 * D + d,
+                                tl.minimum(tl.maximum(y2_f / sc2, -448.0), 448.0).to(
+                                    tl.float8e4nv
+                                ),
+                            )
 
 
 @triton.jit
@@ -365,6 +555,7 @@ def _swiglu_bf16_or_fp8_kernel(
     WRITE_FP8: tl.constexpr,
     D_FF: tl.constexpr,
     BLOCK_FF: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     base_in = pid * (2 * D_FF)
@@ -380,6 +571,27 @@ def _swiglu_bf16_or_fp8_kernel(
             )
             act = ((g * tl.sigmoid(g)) * u).to(tl.bfloat16)
             tl.store(out_bf16_ptr + base_out + offs, act, mask=m)
+    elif GROUP128:
+        N_G_TOT: tl.constexpr = D_FF // 128
+        N_G_BLK: tl.constexpr = BLOCK_FF // 128
+        g_blk_offs = tl.arange(0, N_G_BLK)
+        for st in range(0, D_FF, BLOCK_FF):
+            offs = st + tl.arange(0, BLOCK_FF)
+            m = offs < D_FF
+            g = tl.load(gu_ptr + base_in + offs, mask=m, other=0.0).to(tl.float32)
+            u = tl.load(gu_ptr + base_in + D_FF + offs, mask=m, other=0.0).to(
+                tl.float32
+            )
+            act_f = ((g * tl.sigmoid(g)) * u).to(tl.bfloat16).to(tl.float32)
+            act_g = tl.reshape(act_f, [N_G_BLK, 128])
+            sc_g = tl.maximum(tl.max(tl.abs(act_g), axis=1) / 448.0, 1.0e-12)
+            g_idx = (st // 128) + g_blk_offs
+            tl.store(scale_ptr + pid * N_G_TOT + g_idx, sc_g, mask=(g_idx < N_G_TOT))
+            yq = tl.reshape(
+                tl.minimum(tl.maximum(act_g / sc_g[:, None], -448.0), 448.0),
+                [BLOCK_FF],
+            ).to(tl.float8e4nv)
+            tl.store(out_fp8_ptr + base_out + offs, yq, mask=m)
     else:
         amax = 0.0
         for st in range(0, D_FF, BLOCK_FF):
@@ -435,7 +647,7 @@ def _aux5_rmsnorm_kernel(
 
 
 @triton.jit
-def _entry_dual_eh_norm_kernel(
+def _entry_dual_eh_norm_fp8_kernel(
     ea_ptr,  # [M, 2048] bf16 (raw E[x_a])
     hf_ptr,  # [M, 2048] bf16 (h_fused)
     valid_ptr,  # [M] bool
@@ -443,11 +655,17 @@ def _entry_dual_eh_norm_kernel(
     mtp_hw_ptr,  # [2048] bf16
     si_ew_ptr,  # [2048] bf16
     si_hw_ptr,  # [2048] bf16
-    mtp_cat_ptr,  # [M, 4096] bf16
-    si_cat_ptr,  # [M, 4096] bf16
+    mtp_cat_bf16_ptr,  # [M, 4096] bf16 (written iff not WRITE_FP8)
+    si_cat_bf16_ptr,  # [M, 4096] bf16 (written iff not WRITE_FP8)
+    mtp_cat_fp8_ptr,  # [M, 4096] fp8e4nv (written iff WRITE_FP8)
+    mtp_sc_ptr,  # [M, 1] fp32
+    si_cat_fp8_ptr,  # [M, 4096] fp8e4nv (written iff WRITE_FP8)
+    si_sc_ptr,  # [M, 1] fp32
     anc_rms_ptr,  # [M] fp32
     eps: float,
+    WRITE_FP8: tl.constexpr,
     D: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     d = tl.arange(0, D)
@@ -458,22 +676,96 @@ def _entry_dual_eh_norm_kernel(
     e_inv = tl.rsqrt(e_sq + eps)
     mew = tl.load(mtp_ew_ptr + d).to(tl.float32)
     sew = tl.load(si_ew_ptr + d).to(tl.float32)
-    tl.store(mtp_cat_ptr + pid * (2 * D) + d, (ef * e_inv * mew).to(tl.bfloat16))
-    tl.store(si_cat_ptr + pid * (2 * D) + d, (ef * e_inv * sew).to(tl.bfloat16))
+    me_bf = (ef * e_inv * mew).to(tl.bfloat16)
+    se_bf = (ef * e_inv * sew).to(tl.bfloat16)
 
     vp = tl.load(valid_ptr + pid).to(tl.int1)
-    if not vp:
-        z = tl.zeros([D], dtype=tl.bfloat16)
-        tl.store(mtp_cat_ptr + pid * (2 * D) + D + d, z)
-        tl.store(si_cat_ptr + pid * (2 * D) + D + d, z)
-        return
+    if vp:
+        hf = tl.load(hf_ptr + pid * D + d).to(tl.float32)
+        h_inv = tl.rsqrt(tl.sum(hf * hf, axis=0) / D + eps)
+        mhw = tl.load(mtp_hw_ptr + d).to(tl.float32)
+        shw = tl.load(si_hw_ptr + d).to(tl.float32)
+        mh_bf = (hf * h_inv * mhw).to(tl.bfloat16)
+        sh_bf = (hf * h_inv * shw).to(tl.bfloat16)
+    else:
+        mh_bf = tl.zeros([D], dtype=tl.bfloat16)
+        sh_bf = tl.zeros([D], dtype=tl.bfloat16)
 
-    hf = tl.load(hf_ptr + pid * D + d).to(tl.float32)
-    h_inv = tl.rsqrt(tl.sum(hf * hf, axis=0) / D + eps)
-    mhw = tl.load(mtp_hw_ptr + d).to(tl.float32)
-    shw = tl.load(si_hw_ptr + d).to(tl.float32)
-    tl.store(mtp_cat_ptr + pid * (2 * D) + D + d, (hf * h_inv * mhw).to(tl.bfloat16))
-    tl.store(si_cat_ptr + pid * (2 * D) + D + d, (hf * h_inv * shw).to(tl.bfloat16))
+    if not WRITE_FP8:
+        tl.store(mtp_cat_bf16_ptr + pid * (2 * D) + d, me_bf)
+        tl.store(mtp_cat_bf16_ptr + pid * (2 * D) + D + d, mh_bf)
+        tl.store(si_cat_bf16_ptr + pid * (2 * D) + d, se_bf)
+        tl.store(si_cat_bf16_ptr + pid * (2 * D) + D + d, sh_bf)
+    elif GROUP128:
+        N_G: tl.constexpr = D // 128
+        g_offs = tl.arange(0, N_G)
+        mef_g = tl.reshape(me_bf.to(tl.float32), [N_G, 128])
+        mhf_g = tl.reshape(mh_bf.to(tl.float32), [N_G, 128])
+        sef_g = tl.reshape(se_bf.to(tl.float32), [N_G, 128])
+        shf_g = tl.reshape(sh_bf.to(tl.float32), [N_G, 128])
+        sc_me = tl.maximum(tl.max(tl.abs(mef_g), axis=1) / 448.0, 1.0e-12)
+        sc_mh = tl.maximum(tl.max(tl.abs(mhf_g), axis=1) / 448.0, 1.0e-12)
+        sc_se = tl.maximum(tl.max(tl.abs(sef_g), axis=1) / 448.0, 1.0e-12)
+        sc_sh = tl.maximum(tl.max(tl.abs(shf_g), axis=1) / 448.0, 1.0e-12)
+        tl.store(mtp_sc_ptr + pid * (2 * N_G) + g_offs, sc_me)
+        tl.store(mtp_sc_ptr + pid * (2 * N_G) + N_G + g_offs, sc_mh)
+        tl.store(si_sc_ptr + pid * (2 * N_G) + g_offs, sc_se)
+        tl.store(si_sc_ptr + pid * (2 * N_G) + N_G + g_offs, sc_sh)
+        tl.store(
+            mtp_cat_fp8_ptr + pid * (2 * D) + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(mef_g / sc_me[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
+        tl.store(
+            mtp_cat_fp8_ptr + pid * (2 * D) + D + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(mhf_g / sc_mh[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
+        tl.store(
+            si_cat_fp8_ptr + pid * (2 * D) + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(sef_g / sc_se[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
+        tl.store(
+            si_cat_fp8_ptr + pid * (2 * D) + D + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(shf_g / sc_sh[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
+    else:
+        mef, mhf = me_bf.to(tl.float32), mh_bf.to(tl.float32)
+        sef, shf = se_bf.to(tl.float32), sh_bf.to(tl.float32)
+        sc_m = tl.maximum(
+            tl.maximum(tl.max(tl.abs(mef), axis=0), tl.max(tl.abs(mhf), axis=0))
+            / 448.0,
+            1.0e-12,
+        )
+        sc_s = tl.maximum(
+            tl.maximum(tl.max(tl.abs(sef), axis=0), tl.max(tl.abs(shf), axis=0))
+            / 448.0,
+            1.0e-12,
+        )
+        tl.store(mtp_sc_ptr + pid, sc_m)
+        tl.store(si_sc_ptr + pid, sc_s)
+        tl.store(
+            mtp_cat_fp8_ptr + pid * (2 * D) + d,
+            tl.minimum(tl.maximum(mef / sc_m, -448.0), 448.0).to(tl.float8e4nv),
+        )
+        tl.store(
+            mtp_cat_fp8_ptr + pid * (2 * D) + D + d,
+            tl.minimum(tl.maximum(mhf / sc_m, -448.0), 448.0).to(tl.float8e4nv),
+        )
+        tl.store(
+            si_cat_fp8_ptr + pid * (2 * D) + d,
+            tl.minimum(tl.maximum(sef / sc_s, -448.0), 448.0).to(tl.float8e4nv),
+        )
+        tl.store(
+            si_cat_fp8_ptr + pid * (2 * D) + D + d,
+            tl.minimum(tl.maximum(shf / sc_s, -448.0), 448.0).to(tl.float8e4nv),
+        )
 
 
 @triton.jit
@@ -489,6 +781,7 @@ def _slot_init_assemble_with_ctx0_kernel(
     h_out_ptr,  # [M, 7, 2048] bf16
     hn0_out_ptr,  # [M, 7, 2048] bf16 (pre-computed input_layernorm(h_0)!)
     eps: float,
+    HAS_CTX0: tl.constexpr,
     D: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
@@ -506,15 +799,10 @@ def _slot_init_assemble_with_ctx0_kernel(
     else:
         arms = tl.load(anc_rms_ptr + pid_m)
         se = tl.load(slot_emb_ptr + (pid_s - 1) * D + d).to(tl.float32)
-        if vp:
-            td = tl.load(tail_delta_ptr + (pid_m * 6 + (pid_s - 1)) * D + d).to(
-                tl.float32
-            )
-            h_val = (arms * (se + td)).to(tl.bfloat16)
-        else:
-            h_val = (arms * se).to(tl.bfloat16)
+        td = tl.load(tail_delta_ptr + (pid_m * 6 + (pid_s - 1)) * D + d).to(tl.float32)
+        h_val = (arms * (se + td)).to(tl.bfloat16)
 
-    if vp:
+    if HAS_CTX0 and vp:
         c0 = tl.load(ctx0_ptr + pid_m * D + d)
         h_val = (h_val + c0).to(tl.bfloat16)
 
@@ -663,13 +951,11 @@ def _decode_fp4_block16_scale(sb_u8, IS_MX_UE8M0: tl.constexpr):
         return (sb << 23).to(tl.float32, bitcast=True)
     s_exp = (sb >> 3) & 0xF
     s_man = (sb & 0x7).to(tl.float32)
-    # Subnormal E4M3: man * 2^-9 (= 0.001953125); Normal E4M3: (1 + man/8) * 2^(exp - 7)
     s_mag = tl.where(
         s_exp == 0,
         s_man * 0.001953125,
         (1.0 + s_man * 0.125) * tl.exp2((s_exp - 7).to(tl.float32)),
     )
-    # E4M3FN NaN encoding (exp=15, man=7) -> clamp to 0.0 for safety on uninitialized padding slots
     is_nan = (s_exp == 15) & ((sb & 0x7) == 7)
     s_mag = tl.where(is_nan, 0.0, s_mag)
     return tl.where((sb & 0x80) != 0, -s_mag, s_mag)
@@ -753,7 +1039,6 @@ def _qsa_splitk_indirect_flash_kernel(
         )
         return
 
-    # Fold 1/sqrt(256) * log2(e) * k_global_scale into Q once before the KV loop!
     qk_scale_log2 = 0.09016844005556021
     if HAS_KV_GLOBAL_SCALE:
         qk_scale_log2 = qk_scale_log2 * k_global_scale
@@ -912,7 +1197,6 @@ def _qsa_splitk_indirect_flash_kernel(
         inv_l = inv_l * v_global_scale
     o_lo = acc_lo * inv_l[:, None]
     o_hi = acc_hi * inv_l[:, None]
-    # Natural-log LSE = m_max * ln(2) + log(l_sum)
     lse_nat = tl.where(l_sum > 0.0, m_max * 0.6931471805599453 + tl.log(l_sum), -1.0e30)
 
     tl.store(lse_base + offs_m, lse_nat, mask=m_mask)
@@ -931,7 +1215,6 @@ def _qsa_combine_blk7_sink_gate_kernel(
     lse_part_ptr,  # [M * N_KVH * SPLIT_K, M_GRP] fp32
     sink_ptr,  # [N_QH] fp32
     ao_out_ptr,  # [M*7, N_QH * 256] bf16
-    stats_out_ptr,  # [M*7, 2 * N_QH] fp32
     stride_qm: int,
     SPLIT_K: tl.constexpr,
     N_QH: tl.constexpr = 16,
@@ -1002,7 +1285,6 @@ def _qsa_combine_blk7_sink_gate_kernel(
     else:
         lse_kv = lse_blk
 
-    p_sink = tl.sigmoid(s_sink - lse_kv)
     m_all = tl.maximum(lse_kv, s_sink)
     lse_all = m_all + tl.log(tl.exp(lse_kv - m_all) + tl.exp(s_sink - m_all))
 
@@ -1013,11 +1295,6 @@ def _qsa_combine_blk7_sink_gate_kernel(
     ao = (w_pre * o_pre + w_blk * o_blk) * tl.sigmoid(gate)
 
     tl.store(ao_out_ptr + row_g * (N_QH * 256) + pid_h * 256 + d, ao.to(tl.bfloat16))
-    x2 = 0.2 * lse_kv
-    tanh_lse = 2.0 * tl.sigmoid(x2) - 1.0
-    st_base = stats_out_ptr + row_g * (2 * N_QH)
-    tl.store(st_base + pid_h, p_sink)
-    tl.store(st_base + N_QH + pid_h, tanh_lse)
 
 
 def choose_qsa_split_k(
@@ -1046,7 +1323,7 @@ def max_qsa_split_rows(max_bs: int, num_sms: int, num_kv_heads: int = 2) -> int:
 def _gdn_conv4_silu_l2norm_prep_kernel(
     q_draft_ptr,  # [M, 7, stride_qd] bf16 (q_draft[N_HK*128] at col 0)
     kvzab_ptr,  # [M, 7, stride_kvd] bf16 (for readonly: z; for wy: k[N_HK*128], v[N_HV*128], z[N_HV*128], ab[2*N_HV] at kv_off)
-    qkv_bnd_ptr,  # [M, 3, stride_bnd] bf16 (q_bnd[N_HK*128] [, k_bnd[N_HK*128], v_bnd[N_HV*128]])
+    qkv_bnd_ptr,  # [M, 3, stride_bnd] bf16 (q_bnd[N_HK*128] [, k_bnd[N_HK*128], v_bnd[N_HV*128]] starting at bnd_col_off)
     bnd_valid_ptr,  # [M, 3] bool
     conv_w_ptr,  # [N_HK*128 or (2*N_HK+N_HV)*128, 4] bf16
     dt_bias_ptr,  # [N_HV] fp32 (used iff IS_WY)
@@ -1060,6 +1337,7 @@ def _gdn_conv4_silu_l2norm_prep_kernel(
     stride_kvd: int,
     stride_bnd: int,
     kv_off: int,
+    bnd_col_off: int,
     IS_WY: tl.constexpr,
     N_HV: tl.constexpr = 32,
     N_HK: tl.constexpr = 16,
@@ -1081,7 +1359,7 @@ def _gdn_conv4_silu_l2norm_prep_kernel(
     cw_q2 = tl.load(conv_w_ptr + q_col * 4 + 2).to(tl.float32)
     cw_q3 = tl.load(conv_w_ptr + q_col * 4 + 3).to(tl.float32)
 
-    qb_base = qkv_bnd_ptr + pid_m * 3 * stride_bnd
+    qb_base = qkv_bnd_ptr + pid_m * 3 * stride_bnd + bnd_col_off
     qm3 = tl.where(bv0, tl.load(qb_base + 0 * stride_bnd + q_col).to(tl.float32), 0.0)
     qm2 = tl.where(bv1, tl.load(qb_base + 1 * stride_bnd + q_col).to(tl.float32), 0.0)
     qm1 = tl.where(bv2, tl.load(qb_base + 2 * stride_bnd + q_col).to(tl.float32), 0.0)
@@ -1321,103 +1599,71 @@ def _gdn_state_wy7_gated_norm_kernel(
         tl.store(o_out_ptr + row_s * out_cols + pid_hv * 128 + d, o_gated)
 
 
-@triton.jit
-def _clsm_gate_apply_add_kernel(
-    ao_ptr,  # [N, 2048] bf16 (in-place updated: ao += go * gate)
-    go_ptr,  # [N, 2048] bf16
-    dyn_ptr,  # [N, 2048] bf16 (gate_up(lat))
-    base_sc_ptr,  # [2048] fp32
-    D: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    d = tl.arange(0, D)
-    ao = tl.load(ao_ptr + pid * D + d)
-    go = tl.load(go_ptr + pid * D + d).to(tl.float32)
-    dy = tl.load(dyn_ptr + pid * D + d).to(tl.float32)
-    bs = tl.load(base_sc_ptr + d)
-    th = 2.0 * tl.sigmoid(2.0 * dy) - 1.0
-    gated = (go * (bs + 0.5 * th)).to(tl.bfloat16)
-    tl.store(ao_ptr + pid * D + d, (ao + gated).to(tl.bfloat16))
-
-
 # ============================================================================
-# 6. Single-Launch QSP-Bridge 8-Head Causal ALiBi Spine + Recurrent Gate
+# 6. Pre-MLP Minimal 8-Head Causal ALiBi Spine + Direct FP8 Quant
 # ============================================================================
 
 
 @triton.jit
-def _qsp_spine7_fused_kernel(
-    hn_all_ptr,  # [M, 7, 1536] bf16 (q_p[512], gq_p[512], ctx_raw[512])
-    en_all_ptr,  # [M, 7, stride_en_b] bf16 (k_p[512], v_p[512], adj_v[512], ge_p[512] [, e_lat[512]])
-    u_prev_ptr,  # [M, 7, 512] fp32 (read iff HAS_UPREV, written as u_next!)
-    u_next_ptr,  # [M, 7, 512] fp32
-    alibi_ptr,  # [8, 7, 7] fp32
-    gate_bias_ptr,  # [512] fp32
-    rec_bias_ptr,  # [512] fp32 (used iff HAS_UPREV)
-    u_mod_out_ptr,  # [M, 7, 512] bf16
-    steer_in_ptr,  # [M, 7, 1024] bf16 (written iff HAS_STEER: [e_lat(512), u_next(512)])
-    stride_en_b: int,
-    HAS_UPREV: tl.constexpr,
-    HAS_STEER: tl.constexpr,
+def _qsp_spine7_minimal_fp8_kernel(
+    q_ptr,  # [M, B, 512] bf16 (`pfx_q(hn_7)`)
+    kv_ptr,  # [M, B, 1024] bf16 (`[pfx_k(en_7), pfx_v(en_7)]`)
+    alibi_ptr,  # [8, B, B] fp32
+    u_bf16_ptr,  # [M*B, 512] bf16 (written iff not WRITE_FP8)
+    u_fp8_ptr,  # [M*B, 512] fp8e4nv (written iff WRITE_FP8; pass bf16 dummy when False)
+    u_sc_ptr,  # [M*B, 1] fp32 (written iff WRITE_FP8)
+    B: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
+    pid_i = tl.program_id(1)  # 0 .. B - 1
     sd = tl.arange(0, 512)
+    row = pid_m * B + pid_i
 
-    g_bias = tl.load(gate_bias_ptr + sd)
-    if HAS_UPREV:
-        rec_g = tl.sigmoid(tl.load(rec_bias_ptr + sd))
+    qi = tl.load(q_ptr + row * 512 + sd).to(tl.float32)
+    kv_base = kv_ptr + pid_m * (B * 1024)
 
-    hn_base = hn_all_ptr + pid_m * (7 * 1536)
-    en_base = en_all_ptr + pid_m * (7 * stride_en_b)
-    un_base = u_next_ptr + pid_m * (7 * 512)
-    um_base = u_mod_out_ptr + pid_m * (7 * 512)
+    m_val = tl.full([8], -1.0e30, dtype=tl.float32)
+    l_sum = tl.zeros([8], dtype=tl.float32)
+    agg_v = tl.zeros([512], dtype=tl.float32)
 
-    for i in tl.static_range(7):
-        qi = tl.load(hn_base + i * 1536 + sd).to(tl.float32)
-        gqi = tl.load(hn_base + i * 1536 + 512 + sd).to(tl.float32)
-        cxi = tl.load(hn_base + i * 1536 + 1024 + sd).to(tl.float32)
+    for j in range(0, pid_i + 1):
+        kj = tl.load(kv_base + j * 1024 + sd).to(tl.float32)
+        vj = tl.load(kv_base + j * 1024 + 512 + sd).to(tl.float32)
+        prod = tl.reshape(qi * kj, [8, 64])
+        ab = tl.load(alibi_ptr + tl.arange(0, 8) * (B * B) + pid_i * B + j)
+        sc = tl.sum(prod, axis=1) * 0.125 + ab  # 64 ** -0.5 == 0.125
 
-        m_val = tl.full([8], -1.0e30, dtype=tl.float32)
-        l_sum = tl.zeros([8], dtype=tl.float32)
-        agg_v = tl.zeros([512], dtype=tl.float32)
+        m_new = tl.maximum(m_val, sc)
+        a0 = tl.exp(m_val - m_new)
+        pj = tl.exp(sc - m_new)
+        a0_512 = tl.reshape(tl.broadcast_to(a0[:, None], [8, 64]), [512])
+        pj_512 = tl.reshape(tl.broadcast_to(pj[:, None], [8, 64]), [512])
+        agg_v = agg_v * a0_512 + pj_512 * vj
+        l_sum = l_sum * a0 + pj
+        m_val = m_new
 
-        for j in tl.static_range(i + 1):
-            kj = tl.load(en_base + j * stride_en_b + sd).to(tl.float32)
-            vj = tl.load(en_base + j * stride_en_b + 512 + sd).to(tl.float32)
-            prod = tl.reshape(qi * kj, [8, 64])
-            ab = tl.load(alibi_ptr + tl.arange(0, 8) * 49 + i * 7 + j)
-            sc = tl.sum(prod, axis=1) * 0.125 + ab  # 64 ** -0.5 == 0.125
+    inv_l_512 = tl.reshape(tl.broadcast_to((1.0 / l_sum)[:, None], [8, 64]), [512])
+    u_bf = (agg_v * inv_l_512).to(tl.bfloat16)
 
-            m_new = tl.maximum(m_val, sc)
-            a0 = tl.exp(m_val - m_new)
-            pj = tl.exp(sc - m_new)
-            a0_512 = tl.reshape(tl.broadcast_to(a0[:, None], [8, 64]), [512])
-            pj_512 = tl.reshape(tl.broadcast_to(pj[:, None], [8, 64]), [512])
-            agg_v = agg_v * a0_512 + pj_512 * vj
-            l_sum = l_sum * a0 + pj
-            m_val = m_new
-
-        inv_l_512 = tl.reshape(tl.broadcast_to((1.0 / l_sum)[:, None], [8, 64]), [512])
-        agg_v = agg_v * inv_l_512
-
-        adj_i = tl.load(en_base + i * stride_en_b + 1024 + sd).to(tl.float32)
-        gei = tl.load(en_base + i * stride_en_b + 1536 + sd).to(tl.float32)
-        gate = tl.sigmoid(gqi + gei + g_bias)
-        msg = gate * (agg_v + adj_i)
-
-        if HAS_UPREV:
-            up_i = tl.load(u_prev_ptr + (pid_m * 7 + i) * 512 + sd)
-            u_i = rec_g * up_i + msg
-        else:
-            u_i = msg
-
-        tl.store(un_base + i * 512 + sd, u_i)
-        ctx_m = 2.0 * tl.sigmoid(2.0 * cxi) - 1.0
-        u_mod = (u_i * (1.0 + ctx_m)).to(tl.bfloat16)
-        tl.store(um_base + i * 512 + sd, u_mod)
-
-        if HAS_STEER:
-            elat_i = tl.load(en_base + i * stride_en_b + 2048 + sd)
-            st_off = steer_in_ptr + (pid_m * 7 + i) * 1024
-            tl.store(st_off + sd, elat_i)
-            tl.store(st_off + 512 + sd, u_i.to(tl.bfloat16))
+    if not WRITE_FP8:
+        tl.store(u_bf16_ptr + row * 512 + sd, u_bf)
+    elif GROUP128:
+        uf_g = tl.reshape(u_bf.to(tl.float32), [4, 128])
+        sc_g = tl.maximum(tl.max(tl.abs(uf_g), axis=1) / 448.0, 1.0e-12)
+        tl.store(u_sc_ptr + row * 4 + tl.arange(0, 4), sc_g)
+        tl.store(
+            u_fp8_ptr + row * 512 + sd,
+            tl.reshape(
+                tl.minimum(tl.maximum(uf_g / sc_g[:, None], -448.0), 448.0), [512]
+            ).to(tl.float8e4nv),
+        )
+    else:
+        uf = u_bf.to(tl.float32)
+        sc_u = tl.maximum(tl.max(tl.abs(uf), axis=0) / 448.0, 1.0e-12)
+        tl.store(u_sc_ptr + row, sc_u)
+        tl.store(
+            u_fp8_ptr + row * 512 + sd,
+            tl.minimum(tl.maximum(uf / sc_u, -448.0), 448.0).to(tl.float8e4nv),
+        )

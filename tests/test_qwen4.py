@@ -1,4 +1,4 @@
-"""Unit and CUDA kernel tests for Qwen4-DSpine2 plugin integration, TP sharding, KV formats, and sampler."""
+"""Unit and CUDA kernel tests for Qwen4-DSpine2 plugin, TP sharding, KV formats, and sampler."""
 
 import types
 from unittest import mock
@@ -39,13 +39,35 @@ def _qwen4_hf_config():
         block_size=8,
         num_proposals=7,
         dflash_config={"block_size": 8, "zero_draft_kv": True},
-        dspine2_config={"version": 2, "block_size": 8, "num_proposals": 7},
+        dspine2_config={
+            "version": 2,
+            "block_size": 8,
+            "num_proposals": 7,
+            "clsm_gate_mode": "static",
+            "qsp_core_k": 8192,
+            "qsp_top_m": 16,
+            "qsp_inject_pos": "pre_mlp",
+            "qsp_hop_layers": [3, 4],
+            "qsp_minimal_spine": True,
+            "tail_intermediate_size": 4096,
+            "tail_use_self_attn": False,
+            "tail_use_lm_head_emb": False,
+        },
     )
 
 
 def test_qwen4_config_detection_and_arch_mapping():
     hf_cfg = _qwen4_hf_config()
     assert is_qwen4_dspine2_draft_config(hf_cfg)
+    cfg = Qwen4DSpine2Config.from_hf_config(hf_cfg)
+    assert cfg.clsm_gate_mode == "static"
+    assert cfg.qsp_inject_pos == "pre_mlp"
+    assert cfg.qsp_hop_layers == (3, 4)
+    assert cfg.qsp_top_m == 16
+    assert cfg.qsp_minimal_spine is True
+    assert cfg.tail_intermediate_size == 4096
+    assert cfg.tail_use_self_attn is False
+    assert cfg.tail_use_lm_head_emb is False
     assert plugin.around_draft_kv_ring_pool_rows(lambda *a, **k: 999, hf_cfg) == 0
 
     for algo in ("DSPINE", "dspine", "DSPINE2"):
@@ -99,11 +121,9 @@ def test_qwen4_server_args_allows_multi_tp_and_fp4_kv():
 
 
 def test_qsa_split_k_scaling_and_compact_workspace_bound():
-    # High-SM GPUs (132, 148 SMs) unlock SPLIT_K=32 at small BS
     assert choose_qsa_split_k(1, num_sms=132, num_kv_heads=2) == 32
     assert choose_qsa_split_k(2, num_sms=132, num_kv_heads=2) == 32
     assert choose_qsa_split_k(1, num_sms=148, num_kv_heads=2) == 32
-    # Low/medium-SM GPUs stay within single-wave CTA bounds
     assert choose_qsa_split_k(1, num_sms=78, num_kv_heads=2) == 32
     assert choose_qsa_split_k(2, num_sms=78, num_kv_heads=2) == 16
     assert choose_qsa_split_k(1, num_sms=58, num_kv_heads=2) == 16
@@ -137,7 +157,6 @@ def _pack_fp4_e2m1_test_buffers(x_bf16: torch.Tensor, *, mx_ue8m0: bool):
     nibbles = (sgn_bits | mag_bits).view(slots, heads, dim)
     packed = (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).contiguous()
 
-    # Exact dequantized reference
     lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=x_bf16.device)
     dq = lut[(nibbles & 7).long()] * torch.where(nibbles >= 8, -1.0, 1.0)
     dq = (dq.view(slots, heads, dim // 16, 16) * sc_f.unsqueeze(-1)).view(
@@ -211,7 +230,6 @@ def test_qsa_kernel_hnd_scaled_fp8_and_fp4_kv_formats():
         )
         return o_part, lse_part
 
-    # 1. NHD vs HND BF16 exact equivalence
     o_ref, lse_ref = run_flash(QSAKVPoolDesc.from_plain_tensors(k_nhd, v_nhd))
     k_hnd = (
         k_nhd.view(num_pages, page_size, n_kvh, 256).permute(0, 2, 1, 3).contiguous()
@@ -223,7 +241,6 @@ def test_qsa_kernel_hnd_scaled_fp8_and_fp4_kv_formats():
     assert torch.allclose(o_ref, o_hnd, atol=1e-5, rtol=1e-5)
     assert torch.allclose(lse_ref, lse_hnd, atol=1e-5, rtol=1e-5)
 
-    # 2. Scaled FP8 KV pool (`k_scale != 1, v_scale != 1`)
     k_sc, v_sc = 0.35, 1.45
     k_fp8 = (k_nhd.float() / k_sc).clamp(-448, 448).to(torch.float8_e4m3fn)
     v_fp8 = (v_nhd.float() / v_sc).clamp(-448, 448).to(torch.float8_e4m3fn)
@@ -242,7 +259,6 @@ def test_qsa_kernel_hnd_scaled_fp8_and_fp4_kv_formats():
         F.cosine_similarity(o_fp8.flatten(), o_fp8_ref.flatten(), dim=0).item() > 0.9999
     )
 
-    # 3. FP4-E4M3-Block16 / NVFP4 & FP4-MX-Block16 exact dequant match
     for mode, is_mx, g_ks, g_vs in ((1, False, 0.75, 1.25), (2, True, 1.0, 1.0)):
         kp_u8, ks_u8, k_dq = _pack_fp4_e2m1_test_buffers(k_nhd, mx_ue8m0=is_mx)
         vp_u8, vs_u8, v_dq = _pack_fp4_e2m1_test_buffers(v_nhd, mx_ue8m0=is_mx)
@@ -285,8 +301,6 @@ def test_radix_cache_extend_isolation_and_verify_shift():
     b38_pool = torch.full((max_reqs, 3, D), -99.0, device=dev, dtype=torch.bfloat16)
     bv_pool = torch.ones((max_reqs, 3), device=dev, dtype=torch.bool)
 
-    # Fresh request lands in slot 1 with RadixCache hit (seq_len=500, extend_len=1, is_cont=False):
-    # stale 99.0/-99.0 from previous evicted request MUST NOT leak into slots 0, 1!
     f_hid = torch.ones((1, D), device=dev, dtype=torch.bfloat16) * 3.0
     a_hid = torch.ones((1, 5 * D), device=dev, dtype=torch.bfloat16) * 2.0
     g34 = torch.ones((1, D), device=dev, dtype=torch.bfloat16) * 7.0
@@ -315,7 +329,6 @@ def test_radix_cache_extend_isolation_and_verify_shift():
     assert b34_pool[1, 1].abs().max().item() == 0.0
     assert b34_pool[1, 2].float().mean().item() == 7.0
 
-    # Verify round commits 1 token (new_seq_len=501): bv_pool[1] must shift to [False, True, True], NOT [True, True, True]!
     vf = torch.ones((8, D), device=dev, dtype=torch.bfloat16) * 4.0
     va = torch.ones((8, 5 * D), device=dev, dtype=torch.bfloat16) * 5.0
     vg34 = torch.ones((8, D), device=dev, dtype=torch.bfloat16) * 11.0
@@ -349,7 +362,6 @@ def test_lossless_sampler_mixed_batch_topk_neg1_and_minp():
     bs, B_ver, gamma, V, K_cand = 4, 8, 7, 248320, 1024
 
     logits = torch.randn((bs * B_ver, V), device=dev, dtype=torch.bfloat16) * 2.5
-    # Make top-1 dominant on row 0 (greedy) and give realistic peaks on rows 1..3
     top_peaks = torch.randint(0, V, (bs * B_ver, 8), device=dev)
     logits.scatter_(1, top_peaks, 12.0)
 
@@ -362,9 +374,8 @@ def test_lossless_sampler_mixed_batch_topk_neg1_and_minp():
 
     q_cand = torch.softmax(torch.randn((bs, gamma, K_cand), device=dev), dim=-1)
     q_cand[0].zero_()
-    q_cand[0, :, 0] = 1.0  # Req 0 is greedy and matches argmax -> must accept all 7!
+    q_cand[0, :, 0] = 1.0
 
-    # Mixed batch: [0]=greedy (top_k=-1), [1]=top_k=20, [2]=OpenAI default (top_k=-1, top_p=0.95), [3]=min_p=0.05
     temps = torch.tensor([0.0, 0.8, 0.7, 1.0], device=dev, dtype=torch.float32)
     top_ks = torch.tensor([-1, 20, -1, -1], device=dev, dtype=torch.int32)
     top_ps = torch.tensor([1.0, 0.95, 0.95, 1.0], device=dev, dtype=torch.float32)
@@ -394,7 +405,6 @@ def test_lossless_sampler_mixed_batch_topk_neg1_and_minp():
     assert int(bonus[0].item()) == int(logits.view(bs, B_ver, V)[0, 7].argmax().item())
     assert bool(((bonus >= 0) & (bonus < V)).all().item())
 
-    # Also test pure untruncated full-vocab temperature sampling (`top_k=-1, top_p=1.0, min_p=0.0`)
     acc_full, bon_full = lossless_sparse_rejection_sample(
         candidates=candidates,
         target_logits=logits,
@@ -466,7 +476,7 @@ def _dense_full_vocab_oracle(
             p_filt = torch.where(is_greedy.view(bs, 1), one_hot, p_filt)
         p_steps.append(p_filt)
 
-    p_all = torch.stack(p_steps, dim=1)  # [bs, B_ver, V]
+    p_all = torch.stack(p_steps, dim=1)
     y_prop = candidates[:, 1:]
     c_ids64 = cand_ids.to(torch.int64)
     p_y = p_all[:, :gamma, :].gather(-1, y_prop.unsqueeze(-1)).squeeze(-1)
@@ -512,10 +522,10 @@ def test_lossless_sampler_same_tile_peaks_and_boundary_cases(case: str):
     dev = torch.device("cuda:0")
     V = 248_320
     BLOCK = 1024
-    TILES = (V + BLOCK - 1) // BLOCK  # 243
+    TILES = (V + BLOCK - 1) // BLOCK
     B_ver, gamma, K_cand = 8, 7, 32
 
-    bs = 16  # 16 independent Monte-Carlo rows sharing identical adversarial logits
+    bs = 16
     logits_1row = torch.full((V,), -30.0, device=dev, dtype=torch.bfloat16)
     temp_val, top_k_val, top_p_val, min_p_val, max_req_tk = 0.6, 20, 0.95, 0.0, 20
 
@@ -538,20 +548,17 @@ def test_lossless_sampler_same_tile_peaks_and_boundary_cases(case: str):
             logits_1row[tid] = 5.0 - rank / 32.0
         proposed_target = peaks[-1]
     elif case == "12_peaks_same_tile_topk20":
-        # Exceeds TOP_T = 8 in a single tile; certificate must trigger Exact Fallback C.
         peaks = same_tile_ids(12, tile=0)
         for rank, tid in enumerate(peaks):
             logits_1row[tid] = 5.0 - rank / 32.0
         proposed_target = peaks[-1]
     elif case == "12_peaks_same_tile_topp_decoy":
-        # 9 peaks in tile 0 where 9th peak (dropped by tile 0) exceeds decoy peaks in tiles 1..3,
-        # while tile survivors alone would have summed >= top_p = 0.95 without strict M_outside certificate!
         peaks = same_tile_ids(9, tile=0)
         for tid in peaks[:8]:
-            logits_1row[tid] = 4.0  # 8 equal high peaks
-        logits_1row[peaks[8]] = 3.5  # 9th peak in tile 0 (belongs inside top_p=0.95!)
+            logits_1row[tid] = 4.0
+        logits_1row[peaks[8]] = 3.5
         for decoy_tile in (1, 2, 3):
-            logits_1row[decoy_tile * 4] = 3.25  # smaller decoys in other tiles
+            logits_1row[decoy_tile * 4] = 3.25
         temp_val, top_k_val, top_p_val, max_req_tk = 0.5, -1, 0.95, -1
         proposed_target = peaks[8]
     elif case == "12_peaks_same_tile_minp":
@@ -564,18 +571,16 @@ def test_lossless_sampler_same_tile_peaks_and_boundary_cases(case: str):
         logits_1row.fill_(-float("inf"))
         peaks = same_tile_ids(10, tile=3) + same_tile_ids(15, tile=5)
         for tid in peaks:
-            logits_1row[tid] = 2.5  # 25 tied BF16 tokens across 2 tiles with top_k=20
+            logits_1row[tid] = 2.5
         temp_val, top_k_val, top_p_val, max_req_tk = 0.8, 20, 1.0, 20
         proposed_target = sorted(peaks)[19]
-    else:  # flat_equal_logits
+    else:
         logits_1row.zero_()
         temp_val, top_k_val, top_p_val, max_req_tk = 1.0, 12, 1.0, 12
         proposed_target = 11
 
     logits = logits_1row.view(1, 1, V).expand(bs, B_ver, V).contiguous().view(-1, V)
 
-    # Draft proposes `proposed_target` with q = 0.5 (and another token with q = 0.5) so both
-    # rejection acceptance `min(1, p(proposed_target)/0.5)` and residual bonus `(p - q)_+` test `proposed_target`.
     cand_ids = torch.zeros((bs, gamma, K_cand), device=dev, dtype=torch.int32)
     for k in range(K_cand):
         cand_ids[:, :, k] = k
@@ -632,16 +637,18 @@ def test_lossless_sampler_same_tile_peaks_and_boundary_cases(case: str):
 
 def _build_synthetic_draft_state(cfg: Qwen4DSpine2Config, dev: torch.device):
     H = cfg.hidden_size
+    num_hops = len(cfg.qsp_hop_layers)
     sd = {}
     for i in range(5):
         sd[f"aux_fusion.norms.{i}.weight"] = torch.ones(
             (H,), device=dev, dtype=torch.bfloat16
         )
     sd["aux_fusion.down.weight"] = (
-        torch.randn((512, 5 * H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((cfg.aux_fusion_rank, 5 * H), device=dev, dtype=torch.bfloat16)
+        * 0.02
     )
     sd["aux_fusion.up.weight"] = (
-        torch.randn((H, 512), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((H, cfg.aux_fusion_rank), device=dev, dtype=torch.bfloat16) * 0.02
     )
     sd["mtp_slot0.enorm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
     sd["mtp_slot0.hnorm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
@@ -652,28 +659,33 @@ def _build_synthetic_draft_state(cfg: Qwen4DSpine2Config, dev: torch.device):
     sd["slot_init.enorm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
     sd["slot_init.hnorm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
     sd["slot_init.down.weight"] = (
-        torch.randn((6 * 512, 2 * H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((6 * cfg.ctx_slot_rank, 2 * H), device=dev, dtype=torch.bfloat16)
+        * 0.02
     )
     sd["slot_init.up"] = (
-        torch.randn((6, 512, H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((6, cfg.ctx_slot_rank, H), device=dev, dtype=torch.bfloat16) * 0.02
     )
     sd["slot_init.slot_embed"] = (
         torch.randn((6, H), device=dev, dtype=torch.bfloat16) * 0.02
     )
-    sd["context_proj.weight"] = (
-        torch.randn((H, 6 * H), device=dev, dtype=torch.bfloat16) * 0.02
-    )
-    sd["context_norm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
-    sd["layer_fusion_weights"] = torch.zeros((5, 6), device=dev, dtype=torch.bfloat16)
+    if cfg.use_per_layer_ctx_inject:
+        sd["context_proj.weight"] = (
+            torch.randn((H, 6 * H), device=dev, dtype=torch.bfloat16) * 0.02
+        )
+        sd["context_norm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
+        sd["layer_fusion_weights"] = torch.zeros(
+            (cfg.num_hidden_layers, 6), device=dev, dtype=torch.float32
+        )
 
-    for li in range(5):
+    for li in range(cfg.num_hidden_layers):
         p = f"layers.{li}"
-        sd[f"{p}.ctx_inject_proj.weight"] = (
-            torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
-        )
-        sd[f"{p}.ctx_inject_gate"] = (
-            torch.ones((H,), device=dev, dtype=torch.bfloat16) * 0.1
-        )
+        if cfg.use_per_layer_ctx_inject:
+            sd[f"{p}.ctx_inject_proj.weight"] = (
+                torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
+            )
+            sd[f"{p}.ctx_inject_gate"] = (
+                torch.ones((H,), device=dev, dtype=torch.bfloat16) * 0.1
+            )
         sd[f"{p}.input_layernorm.weight"] = torch.ones(
             (H,), device=dev, dtype=torch.bfloat16
         )
@@ -716,20 +728,30 @@ def _build_synthetic_draft_state(cfg: Qwen4DSpine2Config, dev: torch.device):
         sd[f"{p}.qsa_reader.sink_logits"] = torch.zeros(
             (16,), device=dev, dtype=torch.float32
         )
-        sd[f"{p}.qsa_reader.o_adapt_down.weight"] = (
-            torch.randn((256, H), device=dev, dtype=torch.bfloat16) * 0.02
-        )
-        sd[f"{p}.qsa_reader.o_adapt_up.weight"] = (
-            torch.randn((H, 256), device=dev, dtype=torch.bfloat16) * 0.02
-        )
+        if cfg.qsa_use_qo_adapter:
+            sd[f"{p}.qsa_reader.o_adapt_down.weight"] = (
+                torch.randn((256, H), device=dev, dtype=torch.bfloat16) * 0.02
+            )
+            sd[f"{p}.qsa_reader.o_adapt_up.weight"] = (
+                torch.randn((H, 256), device=dev, dtype=torch.bfloat16) * 0.02
+            )
         sd[f"{p}.mlp.gate_proj.weight"] = (
-            torch.randn((6144, H), device=dev, dtype=torch.bfloat16) * 0.02
+            torch.randn(
+                (cfg.dense_intermediate_size, H), device=dev, dtype=torch.bfloat16
+            )
+            * 0.02
         )
         sd[f"{p}.mlp.up_proj.weight"] = (
-            torch.randn((6144, H), device=dev, dtype=torch.bfloat16) * 0.02
+            torch.randn(
+                (cfg.dense_intermediate_size, H), device=dev, dtype=torch.bfloat16
+            )
+            * 0.02
         )
         sd[f"{p}.mlp.down_proj.weight"] = (
-            torch.randn((H, 6144), device=dev, dtype=torch.bfloat16) * 0.02
+            torch.randn(
+                (H, cfg.dense_intermediate_size), device=dev, dtype=torch.bfloat16
+            )
+            * 0.02
         )
 
         gmode = cfg.gdn_modes[li]
@@ -770,74 +792,43 @@ def _build_synthetic_draft_state(cfg: Qwen4DSpine2Config, dev: torch.device):
             sd[f"{cp}.base_scale"] = torch.full(
                 (H,), 0.15, device=dev, dtype=torch.float32
             )
-            sd[f"{cp}.h_down.weight"] = (
-                torch.randn((128, H), device=dev, dtype=torch.bfloat16) * 0.02
-            )
-            sd[f"{cp}.s_down.weight"] = (
-                torch.randn((128, 32), device=dev, dtype=torch.float32) * 0.05
-            )
-            sd[f"{cp}.s_down.bias"] = torch.zeros(
-                (128,), device=dev, dtype=torch.float32
-            )
-            sd[f"{cp}.gate_up.weight"] = (
-                torch.randn((H, 128), device=dev, dtype=torch.bfloat16) * 0.02
-            )
 
     sd["norm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
-    sd["bridge.core_ids"] = torch.arange(cfg.qsp_core_k, device=dev, dtype=torch.int64)
-    sd["bridge.cluster_token_ids"] = torch.randint(
-        0,
-        cfg.vocab_size,
-        (cfg.qsp_num_clusters, cfg.qsp_cluster_cap),
-        device=dev,
-        dtype=torch.int32,
-    )
-    sd["bridge.cluster_is_novel"] = torch.ones(
-        (cfg.qsp_num_clusters, cfg.qsp_cluster_cap), device=dev, dtype=torch.bool
+    sd["bridge.core_ids"] = torch.arange(
+        min(cfg.qsp_core_k, cfg.vocab_size), device=dev, dtype=torch.int64
     )
     sd["bridge.pfx_q.weight"] = (
-        torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
-    )
-    sd["bridge.gate_q.weight"] = (
-        torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((cfg.qsp_spine_dim, H), device=dev, dtype=torch.bfloat16) * 0.02
     )
     sd["bridge.pfx_k.weight"] = (
-        torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((cfg.qsp_spine_dim, H), device=dev, dtype=torch.bfloat16) * 0.02
     )
     sd["bridge.pfx_v.weight"] = (
-        torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((cfg.qsp_spine_dim, H), device=dev, dtype=torch.bfloat16) * 0.02
     )
-    sd["bridge.adj_v.weight"] = (
-        torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
+    sd["bridge.raw_inv_temp"] = torch.zeros(
+        (num_hops,), device=dev, dtype=torch.float32
     )
-    sd["bridge.gate_e.weight"] = (
-        torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
+    sd["bridge.write_scales"] = torch.full(
+        (num_hops,), 0.1, device=dev, dtype=torch.float32
     )
-    sd["bridge.raw_inv_temp"] = torch.zeros((4,), device=dev, dtype=torch.float32)
-    sd["bridge.write_scales"] = torch.full((4,), 0.1, device=dev, dtype=torch.float32)
-    sd["bridge.steer_scales"] = torch.full((4,), 0.1, device=dev, dtype=torch.float32)
     sd["bridge.read_res_scales"] = torch.full(
-        (4,), 0.1, device=dev, dtype=torch.float32
+        (num_hops,), 0.1, device=dev, dtype=torch.float32
     )
-    sd["bridge.gate_biases"] = torch.zeros((4, 512), device=dev, dtype=torch.float32)
-    sd["bridge.rec_gate_biases"] = torch.zeros(
-        (3, 512), device=dev, dtype=torch.float32
-    )
-    for hop in range(4):
+    for hop in range(num_hops):
         sd[f"bridge.read_norms.{hop}.weight"] = torch.ones(
             (H,), device=dev, dtype=torch.bfloat16
         )
         sd[f"bridge.read_gate.{hop}.weight"] = (
-            torch.randn((384, H), device=dev, dtype=torch.bfloat16) * 0.02
+            torch.randn((cfg.qsp_translator_rank, H), device=dev, dtype=torch.bfloat16)
+            * 0.02
         )
         sd[f"bridge.read_down.{hop}.weight"] = (
-            torch.randn((384, H), device=dev, dtype=torch.bfloat16) * 0.02
+            torch.randn((cfg.qsp_translator_rank, H), device=dev, dtype=torch.bfloat16)
+            * 0.02
         )
         sd[f"bridge.read_up.{hop}.weight"] = (
-            torch.randn((H, 384), device=dev, dtype=torch.bfloat16) * 0.02
-        )
-        sd[f"bridge.cluster_routers.{hop}.weight"] = (
-            torch.randn((cfg.qsp_num_clusters, H), device=dev, dtype=torch.bfloat16)
+            torch.randn((H, cfg.qsp_translator_rank), device=dev, dtype=torch.bfloat16)
             * 0.02
         )
         sd[f"bridge.emb_norms.{hop}.weight"] = torch.ones(
@@ -846,62 +837,48 @@ def _build_synthetic_draft_state(cfg: Qwen4DSpine2Config, dev: torch.device):
         sd[f"bridge.state_norms.{hop}.weight"] = torch.ones(
             (H,), device=dev, dtype=torch.bfloat16
         )
-        sd[f"bridge.ctx_mods.{hop}.weight"] = (
-            torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
-        )
-        sd[f"bridge.steer_e_projs.{hop}.weight"] = (
-            torch.randn((512, H), device=dev, dtype=torch.bfloat16) * 0.02
-        )
         sd[f"bridge.write_projs.{hop}.weight"] = (
-            torch.randn((H, 512), device=dev, dtype=torch.bfloat16) * 0.02
-        )
-        sd[f"bridge.steer_out_projs.{hop}.weight"] = (
-            torch.randn((H, 1024), device=dev, dtype=torch.bfloat16) * 0.02
+            torch.randn((H, cfg.qsp_spine_dim), device=dev, dtype=torch.bfloat16) * 0.02
         )
 
-    sd["bridge.innov_norm.weight"] = torch.ones((H,), device=dev, dtype=torch.bfloat16)
-    sd["bridge.spine_norm.weight"] = torch.ones(
-        (512,), device=dev, dtype=torch.bfloat16
-    )
-    sd["bridge.innov_down.weight"] = (
-        torch.randn((512, H + 512), device=dev, dtype=torch.bfloat16) * 0.02
-    )
-    sd["bridge.innov_up.weight"] = (
-        torch.randn((H, 512), device=dev, dtype=torch.bfloat16) * 0.02
-    )
     sd["tail_corrector.h_norm.weight"] = torch.ones(
         (H,), device=dev, dtype=torch.bfloat16
     )
     sd["tail_corrector.embed_norm.weight"] = torch.ones(
         (H,), device=dev, dtype=torch.bfloat16
     )
-    sd["tail_corrector.lm_norm.weight"] = torch.ones(
-        (H,), device=dev, dtype=torch.bfloat16
-    )
     sd["tail_corrector.gate_proj.weight"] = (
-        torch.randn((2048, 3 * H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn(
+            (cfg.tail_intermediate_size, 2 * H), device=dev, dtype=torch.bfloat16
+        )
+        * 0.02
     )
     sd["tail_corrector.up_proj.weight"] = (
-        torch.randn((2048, 3 * H), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn(
+            (cfg.tail_intermediate_size, 2 * H), device=dev, dtype=torch.bfloat16
+        )
+        * 0.02
     )
     sd["tail_corrector.down_proj.weight"] = (
-        torch.randn((H, 2048), device=dev, dtype=torch.bfloat16) * 0.02
+        torch.randn((H, cfg.tail_intermediate_size), device=dev, dtype=torch.bfloat16)
+        * 0.02
     )
-    sd["tail_corrector.pfx_norm.weight"] = torch.ones(
-        (H,), device=dev, dtype=torch.bfloat16
-    )
-    sd["tail_corrector.pfx_q.weight"] = (
-        torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
-    )
-    sd["tail_corrector.pfx_k.weight"] = (
-        torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
-    )
-    sd["tail_corrector.pfx_v.weight"] = (
-        torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
-    )
-    sd["tail_corrector.pfx_o.weight"] = (
-        torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
-    )
+    if cfg.tail_use_self_attn:
+        sd["tail_corrector.pfx_norm.weight"] = torch.ones(
+            (H,), device=dev, dtype=torch.bfloat16
+        )
+        sd["tail_corrector.pfx_q.weight"] = (
+            torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
+        )
+        sd["tail_corrector.pfx_k.weight"] = (
+            torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
+        )
+        sd["tail_corrector.pfx_v.weight"] = (
+            torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
+        )
+        sd["tail_corrector.pfx_o.weight"] = (
+            torch.randn((H, H), device=dev, dtype=torch.bfloat16) * 0.02
+        )
     return sd
 
 
@@ -925,7 +902,6 @@ def test_sm80_bf16_fallback_allocates_zero_fp8_tensors_and_captures_graph():
     m.bind_target_vocab_and_pack(embed_w, head_w, device=dev, use_fp8=False, max_bs=4)
     assert m.use_fp8 is False
 
-    # Verify ZERO float8_e4m3fn tensors exist anywhere on the model or workspace (SM80/SM86 safe!)
     for obj in (m, m._ws):
         for name, val in vars(obj).items():
             if isinstance(val, torch.Tensor):
@@ -993,6 +969,170 @@ def test_sm80_bf16_fallback_allocates_zero_fp8_tensors_and_captures_graph():
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(m._ws.out_toks[:cb], eager_toks)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_qwen4_dspine2_multi_tp_sharding_equivalence():
+    dev = torch.device("cuda:0")
+    torch.manual_seed(19)
+    hf_cfg = _qwen4_hf_config()
+    hf_cfg.vocab_size = 16384
+    hf_cfg.dspine2_config["vocab_size"] = 16384
+    base_cfg = Qwen4DSpine2Config.from_hf_config(hf_cfg)
+    sd = _build_synthetic_draft_state(base_cfg, dev)
+    embed_w = (
+        torch.randn((base_cfg.vocab_size, 2048), device=dev, dtype=torch.bfloat16) * 0.5
+    )
+    head_w = (
+        torch.randn((base_cfg.vocab_size, 2048), device=dev, dtype=torch.bfloat16) * 0.5
+    )
+
+    cb = 2
+    kp_full = {
+        lid: torch.randn((256, 2, 256), device=dev, dtype=torch.bfloat16)
+        for lid in (23, 27, 31, 35, 39)
+    }
+    vp_full = {
+        lid: torch.randn((256, 2, 256), device=dev, dtype=torch.bfloat16)
+        for lid in (23, 27, 31, 35, 39)
+    }
+    gp_full = {
+        gl: torch.randn((8, 32, 128, 128), device=dev, dtype=torch.float32) * 0.02
+        for gl in (34, 38)
+    }
+    anc_tok = torch.tensor([5, 11], device=dev, dtype=torch.int64)
+    anc_pos = torch.tensor([64, 96], device=dev, dtype=torch.int64)
+    vprev = torch.tensor([True, False], device=dev, dtype=torch.bool)
+    h_prev = torch.randn((cb, 2048), device=dev, dtype=torch.bfloat16)
+    aux_prev = torch.randn((cb, 5, 2048), device=dev, dtype=torch.bfloat16)
+    sel = {
+        lid: torch.randint(1, 200, (cb, 2048), device=dev, dtype=torch.int32)
+        for lid in (23, 27, 31, 35, 39)
+    }
+    cnt = {
+        lid: torch.full((cb,), 64, device=dev, dtype=torch.int32)
+        for lid in (23, 27, 31, 35, 39)
+    }
+    ms = torch.arange(cb, device=dev, dtype=torch.int32)
+    bx = {
+        gl: torch.randn((cb, 3, 2048), device=dev, dtype=torch.bfloat16)
+        for gl in (34, 38)
+    }
+    bv = torch.tensor([[True, True, True], [False, False, True]], device=dev)
+
+    m_tp1 = Qwen4DSpine2DraftModel(hf_cfg).to(dev)
+    m_tp1.load_weights(sd.items())
+    m_tp1.bind_target_vocab_and_pack(
+        embed_w, head_w, device=dev, use_fp8=False, max_bs=4, tp_rank=0, tp_size=1
+    )
+    toks_tp1, _, _ = m_tp1.forward_draft_step(
+        anc_tok=anc_tok,
+        anc_pos=anc_pos,
+        valid_prev=vprev,
+        h_prev=h_prev,
+        aux_prev=aux_prev,
+        qsa_k_pools=kp_full,
+        qsa_v_pools=vp_full,
+        qsa_sel_slots=sel,
+        qsa_sel_cnts=cnt,
+        gdn_ssm_pools=gp_full,
+        gdn_mamba_slots=ms,
+        gdn_bnd_x=bx,
+        gdn_bnd_valid=bv,
+        sampling_mode="greedy",
+    )
+    h_tp1 = m_tp1._ws.hn_buf[:cb].clone()
+
+    # Verify lockstep multi-TP execution (`tp_size=4`, where KV heads replicate 2->4 and GDN shards 32->8)
+    import threading
+
+    tp_size = 4
+    barrier = threading.Barrier(tp_size)
+    shared = [None] * tp_size
+
+    def make_ar(r: int):
+        def _ar(x: torch.Tensor) -> torch.Tensor:
+            cur_s = torch.cuda.current_stream(dev)
+            cur_s.synchronize()
+            shared[r] = x.float().clone()
+            cur_s.synchronize()
+            barrier.wait()
+            tot = sum(shared).to(x.dtype)
+            cur_s.synchronize()
+            barrier.wait()
+            x.copy_(tot)
+            cur_s.synchronize()
+            barrier.wait()
+            return x
+
+        return _ar
+
+    ranks = []
+    for r in range(tp_size):
+        mr = Qwen4DSpine2DraftModel(hf_cfg).to(dev)
+        mr.load_weights(sd.items())
+        mr.bind_target_vocab_and_pack(
+            embed_w,
+            head_w,
+            device=dev,
+            use_fp8=False,
+            max_bs=4,
+            tp_rank=r,
+            tp_size=tp_size,
+            all_reduce_fn=make_ar(r),
+        )
+        ranks.append(mr)
+
+    out_ranks = [None] * tp_size
+
+    def run_rank(r: int):
+        s_r = torch.cuda.Stream(device=dev)
+        with torch.cuda.stream(s_r):
+            kv_idx = r // 2
+            kp_r = {
+                lid: kp_full[lid][:, kv_idx : kv_idx + 1, :].contiguous()
+                for lid in kp_full
+            }
+            vp_r = {
+                lid: vp_full[lid][:, kv_idx : kv_idx + 1, :].contiguous()
+                for lid in vp_full
+            }
+            gp_r = {
+                gl: gp_full[gl][:, r * 8 : (r + 1) * 8].contiguous() for gl in gp_full
+            }
+            t_r, _, _ = ranks[r].forward_draft_step(
+                anc_tok=anc_tok,
+                anc_pos=anc_pos,
+                valid_prev=vprev,
+                h_prev=h_prev,
+                aux_prev=aux_prev,
+                qsa_k_pools=kp_r,
+                qsa_v_pools=vp_r,
+                qsa_sel_slots=sel,
+                qsa_sel_cnts=cnt,
+                gdn_ssm_pools=gp_r,
+                gdn_mamba_slots=ms,
+                gdn_bnd_x=bx,
+                gdn_bnd_valid=bv,
+                sampling_mode="greedy",
+            )
+            out_ranks[r] = t_r.clone()
+            s_r.synchronize()
+
+    threads = [threading.Thread(target=run_rank, args=(r,)) for r in range(tp_size)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    for r in range(tp_size):
+        assert torch.equal(out_ranks[r], out_ranks[0]), (r, out_ranks[r], out_ranks[0])
+    cos_tp = torch.nn.functional.cosine_similarity(
+        ranks[0]._ws.hn_buf[:cb].float().view(-1),
+        h_tp1.float().view(-1),
+        dim=0,
+    ).item()
+    assert cos_tp > 0.997, f"Expected TP=4 vs TP=1 h_raw cosine > 0.997, got {cos_tp}"
 
 
 def test_qwen4_sglang100_config_aliases_and_qsa_ring_sizing():

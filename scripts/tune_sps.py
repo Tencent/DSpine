@@ -386,13 +386,17 @@ def run_queue(url, jobs, bs, mode, repeat, raw, request_timeout=None):
                 except Exception as body_error:
                     error["body_read_error"] = str(body_error)
         counts, errors = checked_counts(response, len(payload["input_ids"]), payload["rid"], payload["sampling_params"]["max_new_tokens"]) if error is None else ({}, [])
+        valid_ok = error is None and not errors
+        out_tokens = len(response["output_ids"]) if valid_ok else None
+        finish_type = response["meta_info"]["finish_reason"]["type"] if valid_ok else None
         return {"mode": mode, "batch_size": bs, "repeat": repeat, "excluded_from_metrics": repeat < 0,
                 "source_index": job["source_index"], "copy": job["copy"], "rid": payload["rid"],
                 "input_ids_sha256": hashlib.sha256(json.dumps(payload["input_ids"]).encode()).hexdigest(),
                 "sampling_params": payload["sampling_params"], "started_unix_s": started,
                 "finished_unix_s": time.time(), "request_wall_seconds": time.perf_counter() - begin,
                 "http_status": error.get("status") if error else 200,
-                "response": response, "http_error": error, "validation_errors": errors, "counts": counts}
+                "output_tokens": out_tokens, "finish_reason": finish_type,
+                "http_error": error, "validation_errors": errors, "counts": counts}
 
     records = []
     started, begin = time.time(), time.perf_counter()
@@ -405,7 +409,7 @@ def run_queue(url, jobs, bs, mode, repeat, raw, request_timeout=None):
             raw.flush()  # Retain every HTTP/counter error before rejecting the queue.
     wall = time.perf_counter() - begin
     valid = [r for r in records if not r["http_error"] and not r["validation_errors"]]
-    lengths = [len(r["response"]["output_ids"]) for r in valid]
+    lengths = [r["output_tokens"] for r in valid]
     tokens = sum(lengths)
     accepted = sum(r["counts"]["spec_num_correct_drafts"] for r in valid)
     proposed = sum(r["counts"]["spec_num_proposed_drafts"] for r in valid)
@@ -420,8 +424,8 @@ def run_queue(url, jobs, bs, mode, repeat, raw, request_timeout=None):
             "emitted_tokens_per_verify": tokens / verifies if verifies else None,
             "output_lengths": {"min": min(lengths, default=0), "max": max(lengths, default=0),
                                "median": statistics.median(lengths) if lengths else None},
-            "hit_max_new_tokens_requests": sum(len(r["response"]["output_ids"]) == r["sampling_params"]["max_new_tokens"] for r in valid),
-            "finish_counts": dict(Counter(r["response"]["meta_info"]["finish_reason"]["type"] for r in valid))}
+            "hit_max_new_tokens_requests": sum(r["output_tokens"] == r["sampling_params"]["max_new_tokens"] for r in valid),
+            "finish_counts": dict(Counter(r["finish_reason"] for r in valid))}
 
 
 def measure(url, prefixes, batch_sizes, repeats, max_new_tokens, raw_path, request_timeout=None):
@@ -677,7 +681,7 @@ def main():
         save_json(folder / "ERROR.json", {"status":"FAIL", "error":credentials.redact_text(repr(error))})
         raise
     selected["tuning"] = {"status":report["status"], "selection_status":report["selection_status"],
-                           "report":str(folder / "RESULTS.json"), "min_gain":args.min_gain}
+                           "min_gain":args.min_gain}
     save_json(output, credentials.redact(selected))
     print(json.dumps({"profile":str(output), "status":report["status"], "selection_status":report["selection_status"]}),flush=True)
 

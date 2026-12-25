@@ -1,12 +1,14 @@
-"""Tail walk, RadixCache-safe state commit, and zero-sync lossless sampler for Qwen4-DSpine2.
+"""Top-16 Spine Readout, Single-Vocab `E` Tail Walk, RadixCache-Safe Commit, and Lossless Sampler.
 
 Includes:
-  1. QSP Dynamic Gather-Dot (FP8/BF16 `lm_head`), Online Core+Dyn Softmax, Weighted Gather-Acc,
-     and Inter-Layer Fused RMS-Writeback + Next-Layer Context + Input-RMSNorm.
-  2. 2-Stage Triton Fast Full-248K Vocab Top-K (`triton_fast_vocab_topk`) + Fused Full-Vocab LSE.
-  3. L2-Resident FP8/BF16 `CausalTailCorrector` Walk supporting direct FP8 `lm_head` row reads
-     (eliminating ~970 MB duplicate BF16 `lm_head` retention on FP8 GPUs) and exact
-     `(temperature, top_k, top_p, min_p)` per-request candidate sampling.
+  1. Two-Stage L2-Resident `Core-8192` Top-16 Sharp Soft-Token Readout + Anchor Prepend + `emb_norm` +
+     Direct FP8 Quant (`_qsp_core8k_tile_top16_kernel`, `_qsp_top16_gather_emb_and_norm_fp8_kernel`) and
+     Fused Pre-MLP RMS-Writeback + Post-Attn RMSNorm (`_qsp_rms_writeback_ctx_rmsnorm_kernel`).
+  2. Two-Stage Triton Fast Full-248K Vocab Top-K (`triton_fast_vocab_topk`) + Fused Full-Vocab LSE.
+  3. L2-Resident Single-Vocab `E` `CausalTailCorrector` Walk (`_tail_single_e_prep_fp8_kernel`,
+     `_pfx7_kv_store_attn_fp8_kernel`, `_gather_dot_2d_fp8_or_bf16_kernel`) supporting direct FP8
+     `lm_head` row reads (eliminating ~970 MB duplicate BF16 `lm_head` retention on FP8 GPUs) and
+     exact `(temperature, top_k, top_p, min_p)` per-request candidate sampling.
   4. Zero-Sync GPU Commit Kernels for both EXTEND (with RadixCache fresh-slot isolation and
      chunked-prefill continuation) and TARGET_VERIFY (shifting `bnd_val` accurately).
   5. Zero-Sync, Mixed-Batch-Exact `lossless_sparse_rejection_sample` covering `top_k=-1`,
@@ -15,6 +17,8 @@ Includes:
 
 from __future__ import annotations
 
+import logging
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -22,230 +26,128 @@ import triton
 import triton.language as tl
 
 # ============================================================================
-# 1. QSP-Bridge Sparse Vocab Readout & Fused Inter-Layer Writeback
+# 1. Pre-MLP Top-16 Sharp Soft-Token Readout & Fused RMS-Writeback
 # ============================================================================
 
 
 @triton.jit
-def _gather_dot_2d_fp8_or_bf16_kernel(
-    x_ptr,  # [N, D] bf16
-    x2_ptr,  # [N, D] bf16 (optional residual added to x iff HAS_X2)
-    w_bf16_ptr,  # [V, D] bf16 (used iff not USE_FP8_W)
-    w_fp8_ptr,  # [V, D] fp8e4nv (used iff USE_FP8_W; pass bf16 dummy when False)
-    w_sc_ptr,  # [V] fp32 (used iff USE_FP8_W)
-    ids_ptr,  # [N, K] int32 or int64
-    mask_ptr,  # [N, K] bool (used iff HAS_MASK)
-    out_ptr,  # [N, K] fp32
-    tmax_val_ptr,  # [N, n_tiles] fp32 (written iff WRITE_TILEMAX)
-    tmax_tok_ptr,  # [N, n_tiles] int64 (written iff WRITE_TILEMAX)
-    V: int,
-    K: int,
-    n_tiles: int,
-    stride_x_n: int,
-    stride_ids_n: int,
-    stride_mask_n: int,
-    NEG_FILL: float,
-    USE_FP8_W: tl.constexpr,
-    HAS_MASK: tl.constexpr,
-    WRITE_TILEMAX: tl.constexpr,
-    HAS_X2: tl.constexpr,
-    D: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+def _qsp_core8k_tile_top16_kernel(
+    logits_ptr,  # [N_snd, K_CORE] bf16/fp32
+    top_vals_ptr,  # [N_snd, N_TILES_CORE * TOP_M] fp32
+    top_ids_ptr,  # [N_snd, N_TILES_CORE * TOP_M] int32
+    K_CORE: int,
+    stride_lm: int,
+    N_TILES_CORE: tl.constexpr,
+    BLOCK_CORE: tl.constexpr,
+    TOP_M: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-    k_mask = offs_k < K
+    pid_t = tl.program_id(1)
+    loc = tl.arange(0, BLOCK_CORE)
+    g_idx = pid_t * BLOCK_CORE + loc
+    mk = g_idx < K_CORE
 
-    raw_ids = tl.load(ids_ptr + pid_n * stride_ids_n + offs_k, mask=k_mask, other=0)
-    tok_ids = raw_ids.to(tl.int64)
-    tok_ids = tl.minimum(tl.maximum(tok_ids, 0), V - 1)
+    vals = tl.load(logits_ptr + pid_n * stride_lm + g_idx, mask=mk, other=-1.0e30).to(
+        tl.float32
+    )
+    out_v = top_vals_ptr + (pid_n * N_TILES_CORE + pid_t) * TOP_M
+    out_i = top_ids_ptr + (pid_n * N_TILES_CORE + pid_t) * TOP_M
 
-    acc = tl.zeros([BLOCK_K], dtype=tl.float32)
-    x_row_ptr = x_ptr + pid_n * stride_x_n
-    for d_st in range(0, D, BLOCK_D):
-        offs_d = d_st + tl.arange(0, BLOCK_D)
-        xb = tl.load(x_row_ptr + offs_d)
-        if HAS_X2:
-            xb = (xb + tl.load(x2_ptr + pid_n * D + offs_d)).to(tl.bfloat16)
-        x_vec = xb.to(tl.float32)
-        if USE_FP8_W:
-            w_tile = tl.load(
-                w_fp8_ptr + tok_ids[:, None] * D + offs_d[None, :],
-                mask=k_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-        else:
-            w_tile = tl.load(
-                w_bf16_ptr + tok_ids[:, None] * D + offs_d[None, :],
-                mask=k_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-        acc += tl.sum(w_tile * x_vec[None, :], axis=1)
-
-    if USE_FP8_W:
-        w_sc = tl.load(w_sc_ptr + tok_ids, mask=k_mask, other=1.0)
-        acc = acc * w_sc
-
-    if HAS_MASK:
-        mv = tl.load(
-            mask_ptr + pid_n * stride_mask_n + offs_k, mask=k_mask, other=False
-        )
-        acc = tl.where(mv, acc, NEG_FILL)
-
-    acc_masked = tl.where(k_mask, acc, -1.0e30)
-    tl.store(out_ptr + pid_n * K + offs_k, acc, mask=k_mask)
-
-    if WRITE_TILEMAX:
-        best_pos = tl.argmax(acc_masked, axis=0)
-        best_val = tl.max(acc_masked, axis=0)
-        best_tok = tl.sum(
-            tok_ids * (tl.arange(0, BLOCK_K) == best_pos).to(tl.int64), axis=0
-        )
-        tl.store(tmax_val_ptr + pid_n * n_tiles + pid_k, best_val)
-        tl.store(tmax_tok_ptr + pid_n * n_tiles + pid_k, best_tok)
+    for t in tl.static_range(TOP_M):
+        best_loc = tl.argmax(vals, axis=0)
+        best_val = tl.max(vals, axis=0)
+        best_id = pid_t * BLOCK_CORE + best_loc
+        tl.store(out_v + t, best_val)
+        tl.store(out_i + t, best_id)
+        vals = tl.where(loc == best_loc, -1.0e30, vals)
 
 
 @triton.jit
-def _reduce_tile_argmax_kernel(
-    tmax_val_ptr,  # [C, N_TILES] fp32
-    tmax_tok_ptr,  # [C, N_TILES] int64
-    cur_tok_ptr,  # [C] int64
-    out_toks_ptr,  # [C, B_MAX] int64
-    STEP_S: int,
-    B_MAX: tl.constexpr,
-    N_TILES: tl.constexpr,
-    PAD_TILES: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    offs = tl.arange(0, PAD_TILES)
-    mk = offs < N_TILES
-    vals = tl.load(tmax_val_ptr + pid * N_TILES + offs, mask=mk, other=-1.0e30)
-    toks = tl.load(tmax_tok_ptr + pid * N_TILES + offs, mask=mk, other=0)
-    best_i = tl.argmax(vals, axis=0)
-    best_tok = tl.sum(toks * (offs == best_i).to(tl.int64), axis=0)
-    tl.store(cur_tok_ptr + pid, best_tok)
-    tl.store(out_toks_ptr + pid * B_MAX + STEP_S, best_tok)
-
-
-@triton.jit
-def _weighted_gather_acc_2d_kernel(
-    p_ptr,  # [N, K] bf16
-    emb_ptr,  # [V, D] bf16
-    ids_ptr,  # [N, K] int32 or int64
-    out_ptr,  # [N, D] bf16 (in-place accumulate onto p_core @ emb_core)
-    V: int,
-    K: int,
-    D: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    pid_n = tl.program_id(0)
-    pid_d = tl.program_id(1)
-    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-
-    acc = tl.load(out_ptr + pid_n * D + offs_d).to(tl.float32)
-    for k_st in range(0, K, BLOCK_K):
-        offs_k = k_st + tl.arange(0, BLOCK_K)
-        k_mask = offs_k < K
-        p_vec = tl.load(p_ptr + pid_n * K + offs_k, mask=k_mask, other=0.0).to(
-            tl.float32
-        )
-        if tl.max(p_vec, axis=0) > 1.0e-5:
-            t_ids = tl.load(ids_ptr + pid_n * K + offs_k, mask=k_mask, other=0).to(
-                tl.int64
-            )
-            t_ids = tl.minimum(tl.maximum(t_ids, 0), V - 1)
-            e_tile = tl.load(
-                emb_ptr + t_ids[:, None] * D + offs_d[None, :],
-                mask=k_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            acc += tl.sum(p_vec[:, None] * e_tile, axis=0)
-
-    tl.store(out_ptr + pid_n * D + offs_d, acc.to(tl.bfloat16))
-
-
-@triton.jit
-def _qsp_core_dyn_softmax_kernel(
-    core_ptr,  # [N, K_CORE] bf16
-    dyn_ptr,  # [N, K_DYN] fp32
-    p_core_ptr,  # [N, K_CORE] bf16
-    p_dyn_ptr,  # [N, K_DYN] bf16
+def _qsp_top16_gather_emb_and_norm_fp8_kernel(
+    ea_ptr,  # [M, D] bf16 (raw E[x_a] for slot 0)
+    top_vals_ptr,  # [M*(B-1), CAND_CAP] fp32
+    top_ids_ptr,  # [M*(B-1), CAND_CAP] int32
+    emb_core_ptr,  # [K_CORE, D] bf16
+    emb_norm_w_ptr,  # [D] bf16
+    en_bf16_ptr,  # [M*B, D] bf16 (written iff not WRITE_FP8)
+    en_fp8_ptr,  # [M*B, D] fp8e4nv (written iff WRITE_FP8; pass bf16 dummy when False)
+    en_sc_ptr,  # [M*B, 1] fp32 (written iff WRITE_FP8)
     beta: float,
-    K_CORE: tl.constexpr,
-    K_DYN: tl.constexpr,
-    HAS_DYN: tl.constexpr,
-    BLOCK: tl.constexpr,
+    eps: float,
+    K_CORE: int,
+    B: tl.constexpr,
+    TOP_M: tl.constexpr,
+    CAND_CAP: tl.constexpr,
+    PAD_CAND: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
+    D: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    c_base = pid * K_CORE
-    m_max = -1.0e30
-    for st in range(0, K_CORE, BLOCK):
-        offs = st + tl.arange(0, BLOCK)
-        v = (
-            tl.load(core_ptr + c_base + offs, mask=(offs < K_CORE), other=-1.0e30).to(
-                tl.float32
-            )
-            * beta
-        )
-        m_max = tl.maximum(m_max, tl.max(v, axis=0))
-    if HAS_DYN:
-        for dst in range(0, K_DYN, 256):
-            d_offs = dst + tl.arange(0, 256)
-            dmk = d_offs < K_DYN
-            vd = (
-                tl.load(dyn_ptr + pid * K_DYN + d_offs, mask=dmk, other=-1.0e30).to(
-                    tl.float32
-                )
-                * beta
-            )
-            m_max = tl.maximum(m_max, tl.max(vd, axis=0))
+    pid_m = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    row_out = pid_m * B + pid_s
+    d = tl.arange(0, D)
 
-    l_sum = 0.0
-    for st in range(0, K_CORE, BLOCK):
-        offs = st + tl.arange(0, BLOCK)
-        mk = offs < K_CORE
-        v = (
-            tl.load(core_ptr + c_base + offs, mask=mk, other=-1.0e30).to(tl.float32)
-            * beta
+    if pid_s == 0:
+        e_vec = tl.load(ea_ptr + pid_m * D + d).to(tl.float32)
+    else:
+        snd_row = pid_m * (B - 1) + (pid_s - 1)
+        c_offs = tl.arange(0, PAD_CAND)
+        c_mk = c_offs < CAND_CAP
+        c_vals = tl.load(
+            top_vals_ptr + snd_row * CAND_CAP + c_offs, mask=c_mk, other=-1.0e30
         )
-        l_sum += tl.sum(tl.where(mk, tl.exp(v - m_max), 0.0), axis=0)
-    if HAS_DYN:
-        for dst in range(0, K_DYN, 256):
-            d_offs = dst + tl.arange(0, 256)
-            dmk = d_offs < K_DYN
-            vd = (
-                tl.load(dyn_ptr + pid * K_DYN + d_offs, mask=dmk, other=-1.0e30).to(
-                    tl.float32
-                )
-                * beta
-            )
-            l_sum += tl.sum(tl.where(dmk, tl.exp(vd - m_max), 0.0), axis=0)
+        c_ids = tl.load(top_ids_ptr + snd_row * CAND_CAP + c_offs, mask=c_mk, other=0)
 
-    inv_l = 1.0 / l_sum
-    for st in range(0, K_CORE, BLOCK):
-        offs = st + tl.arange(0, BLOCK)
-        mk = offs < K_CORE
-        v = (
-            tl.load(core_ptr + c_base + offs, mask=mk, other=-1.0e30).to(tl.float32)
-            * beta
+        max_v = tl.max(c_vals, axis=0)
+        rem_vals = c_vals
+        sel_mask = c_offs < 0
+        for _ in tl.static_range(TOP_M):
+            bp = tl.argmax(rem_vals, axis=0)
+            sel_mask = sel_mask | (c_offs == bp)
+            rem_vals = tl.where(c_offs == bp, -1.0e30, rem_vals)
+
+        w_vec = tl.where(sel_mask, tl.exp((c_vals - max_v) * beta), 0.0)
+        inv_w = 1.0 / tl.maximum(tl.sum(w_vec, axis=0), 1.0e-30)
+        p_vec = (w_vec * inv_w).to(tl.bfloat16).to(tl.float32)
+
+        acc_d = tl.zeros([D], dtype=tl.float32)
+        rem_sel = sel_mask
+        for _ in tl.static_range(TOP_M):
+            bp = tl.argmax(tl.where(rem_sel, c_vals, -1.0e30), axis=0)
+            is_bp = c_offs == bp
+            p_t = tl.sum(p_vec * is_bp.to(tl.float32), axis=0)
+            id_t = tl.sum(c_ids * is_bp.to(tl.int32), axis=0).to(tl.int64)
+            id_t = tl.minimum(tl.maximum(id_t, 0), K_CORE - 1)
+            acc_d += p_t * tl.load(emb_core_ptr + id_t * D + d).to(tl.float32)
+            rem_sel = rem_sel & (~is_bp)
+        e_vec = acc_d.to(tl.bfloat16).to(tl.float32)
+
+    nw = tl.load(emb_norm_w_ptr + d).to(tl.float32)
+    inv_e = tl.rsqrt(tl.sum(e_vec * e_vec, axis=0) / D + eps)
+    en_bf = (e_vec * inv_e * nw).to(tl.bfloat16)
+
+    if not WRITE_FP8:
+        tl.store(en_bf16_ptr + row_out * D + d, en_bf)
+    elif GROUP128:
+        N_G: tl.constexpr = D // 128
+        enf_g = tl.reshape(en_bf.to(tl.float32), [N_G, 128])
+        sc_g = tl.maximum(tl.max(tl.abs(enf_g), axis=1) / 448.0, 1.0e-12)
+        tl.store(en_sc_ptr + row_out * N_G + tl.arange(0, N_G), sc_g)
+        tl.store(
+            en_fp8_ptr + row_out * D + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(enf_g / sc_g[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
         )
-        pc = tl.exp(v - m_max) * inv_l
-        tl.store(p_core_ptr + c_base + offs, pc.to(tl.bfloat16), mask=mk)
-    if HAS_DYN:
-        for dst in range(0, K_DYN, 256):
-            d_offs = dst + tl.arange(0, 256)
-            dmk = d_offs < K_DYN
-            vd = (
-                tl.load(dyn_ptr + pid * K_DYN + d_offs, mask=dmk, other=-1.0e30).to(
-                    tl.float32
-                )
-                * beta
-            )
-            pd = tl.exp(vd - m_max) * inv_l
-            tl.store(p_dyn_ptr + pid * K_DYN + d_offs, pd.to(tl.bfloat16), mask=dmk)
+    else:
+        enf = en_bf.to(tl.float32)
+        sc = tl.maximum(tl.max(tl.abs(enf), axis=0) / 448.0, 1.0e-12)
+        tl.store(en_sc_ptr + row_out, sc)
+        tl.store(
+            en_fp8_ptr + row_out * D + d,
+            tl.minimum(tl.maximum(enf / sc, -448.0), 448.0).to(tl.float8e4nv),
+        )
 
 
 @triton.jit
@@ -254,7 +156,7 @@ def _qsp_rms_writeback_ctx_rmsnorm_kernel(
     wproj_ptr,  # [M, B, D] bf16
     ctx_next_ptr,  # [M, D] bf16 (next layer's ctx_delta, added iff HAS_CTX_NEXT)
     valid_ptr,  # [M] bool
-    norm_w_ptr,  # [D] bf16 (next layer's input_layernorm.weight, applied iff DO_NORM)
+    norm_w_ptr,  # [D] bf16 (post_attention_layernorm or next input_layernorm weight, applied iff DO_NORM)
     h_out_ptr,  # [M, B, D] bf16
     hn_out_ptr,  # [M, B, D] bf16
     w_scale: float,
@@ -312,9 +214,8 @@ def _vocab_tile_top16_kernel(
     g_idx = (sub_grp * N_TILES + pid_t) * 4 + lane_4
     mk = g_idx < V
 
-    vals = tl.load(logits_ptr + pid_m * stride_lm + g_idx, mask=mk, other=-1.0e30).to(
-        tl.float32
-    )
+    row_ptr = logits_ptr + pid_m.to(tl.int64) * stride_lm
+    vals = tl.load(row_ptr + g_idx, mask=mk, other=-1.0e30).to(tl.float32)
     out_base_v = out_vals_ptr + (pid_m * N_TILES + pid_t) * TOP_T
     out_base_i = out_ids_ptr + (pid_m * N_TILES + pid_t) * TOP_T
 
@@ -323,7 +224,7 @@ def _vocab_tile_top16_kernel(
         best_val = tl.max(vals, axis=0)
         best_id = ((best_loc >> 2) * N_TILES + pid_t) * 4 + (best_loc & 3)
         tl.store(out_base_v + t, best_val)
-        tl.store(out_base_i + t, best_id)
+        tl.store(out_base_i + t, tl.minimum(best_id, V - 1))
         vals = tl.where(offs == best_loc, -1.0e30, vals)
 
 
@@ -352,9 +253,8 @@ def _vocab_tile_topk_and_lse_kernel(
     mk = g_idx < V
 
     neg_inf = -float("inf")
-    raw_vals = tl.load(
-        logits_ptr + pid_m * stride_lm + g_idx, mask=mk, other=neg_inf
-    ).to(tl.float32)
+    row_ptr = logits_ptr + pid_m.to(tl.int64) * stride_lm
+    raw_vals = tl.load(row_ptr + g_idx, mask=mk, other=neg_inf).to(tl.float32)
 
     req_b = pid_m // B_VER
     temp = tl.maximum(tl.load(temps_ptr + req_b), 1.0e-5)
@@ -365,7 +265,6 @@ def _vocab_tile_topk_and_lse_kernel(
     t_lse = tl.where(t_sum > 0.0, safe_max + tl.log(t_sum), neg_inf)
     tl.store(tile_lse_ptr + pid_m * N_TILES + pid_t, t_lse)
 
-    # Keep valid -inf tokens ordered above out-of-bounds/already-selected lanes so best_id < V always holds.
     avail = mk
     search_vals = tl.where(avail, tl.maximum(raw_vals, -3.4028235e38), neg_inf)
     out_base_v = out_vals_ptr + (pid_m * N_TILES + pid_t) * TOP_T
@@ -410,7 +309,11 @@ def triton_fast_vocab_topk(
         TOP_T = 12
         warps = 4
 
-    if k_cand > N_TILES * TOP_T or stage1_vals_buf.numel() < N_rows * N_TILES * TOP_T:
+    if (
+        k_cand > N_TILES * TOP_T
+        or min(stage1_vals_buf.numel(), stage1_ids_buf.numel())
+        < N_rows * N_TILES * TOP_T
+    ):
         return (
             logits_bf16.topk(k_cand, dim=-1)
             .indices.to(torch.int32)
@@ -442,30 +345,27 @@ def triton_fast_vocab_topk(
 
 
 # ============================================================================
-# 3. L2-Resident FP8/BF16 `CausalTailCorrector` & Lossless Stochastic Sampler
+# 3. Single-Vocab `E` L2-Resident `CausalTailCorrector` & Stochastic Sampler
 # ============================================================================
 
 
 @triton.jit
-def _tail_noinnov_norm_cat_fp8_kernel(
+def _tail_single_e_prep_fp8_kernel(
     tok_ptr,  # [C] int64
-    h_ptr,  # [C, 2048] bf16 (stride_hc)
-    emb_ptr,  # [V, 2048] bf16
-    lm_bf16_ptr,  # [V, 2048] bf16 (used iff not USE_FP8_LM)
-    lm_fp8_ptr,  # [V, 2048] fp8e4nv (used iff USE_FP8_LM; pass bf16 dummy when False)
-    lm_sc_ptr,  # [V] fp32 (used iff USE_FP8_LM)
-    hn_w_ptr,  # [2048] bf16
-    en_w_ptr,  # [2048] bf16
-    ln_w_ptr,  # [2048] bf16
-    cat_bf16_ptr,  # [C, 6144] bf16 (written iff not WRITE_FP8)
-    cat_fp8_ptr,  # [C, 6144] fp8e4nv (written iff WRITE_FP8; pass bf16 dummy when False)
+    hn_pre_ptr,  # [C, B_MAX, D] bf16 (pre-computed tail_corrector.h_norm(h_raw))
+    hn_amax_ptr,  # [C, B_MAX] fp32 (pre-computed max(|hn_pre|) per row)
+    emb_ptr,  # [V, D] bf16
+    en_w_ptr,  # [D] bf16
+    cat_bf16_ptr,  # [C, 2 * D] bf16 (written iff not WRITE_FP8)
+    cat_fp8_ptr,  # [C, 2 * D] fp8e4nv (written iff WRITE_FP8; pass bf16 dummy when False)
     cat_sc_ptr,  # [C, 1] fp32 (written iff WRITE_FP8)
     V: int,
-    stride_hc: int,
+    STEP_S: int,
     eps: float,
-    USE_FP8_LM: tl.constexpr,
+    B_MAX: tl.constexpr,
     WRITE_FP8: tl.constexpr,
     D: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     d = tl.arange(0, D)
@@ -473,37 +373,47 @@ def _tail_noinnov_norm_cat_fp8_kernel(
     tid = tl.load(tok_ptr + pid).to(tl.int64)
     tid = tl.minimum(tl.maximum(tid, 0), V - 1)
 
-    h = tl.load(h_ptr + pid * stride_hc + d).to(tl.float32)
     e = tl.load(emb_ptr + tid * D + d).to(tl.float32)
-    if USE_FP8_LM:
-        w = tl.load(lm_fp8_ptr + tid * D + d).to(tl.float32) * tl.load(lm_sc_ptr + tid)
-    else:
-        w = tl.load(lm_bf16_ptr + tid * D + d).to(tl.float32)
-
-    hw = tl.load(hn_w_ptr + d).to(tl.float32)
     ew = tl.load(en_w_ptr + d).to(tl.float32)
-    lw = tl.load(ln_w_ptr + d).to(tl.float32)
-
-    hn = (h * tl.rsqrt(tl.sum(h * h, axis=0) / D + eps) * hw).to(tl.bfloat16)
     en = (e * tl.rsqrt(tl.sum(e * e, axis=0) / D + eps) * ew).to(tl.bfloat16)
-    wn = (w * tl.rsqrt(tl.sum(w * w, axis=0) / D + eps) * lw).to(tl.bfloat16)
+
+    hn_row = pid * B_MAX + STEP_S
+    hn = tl.load(hn_pre_ptr + hn_row * D + d)
 
     if not WRITE_FP8:
-        base_out = cat_bf16_ptr + pid * (3 * D)
+        base_out = cat_bf16_ptr + pid * (2 * D)
         tl.store(base_out + d, hn)
         tl.store(base_out + D + d, en)
-        tl.store(base_out + 2 * D + d, wn)
+    elif GROUP128:
+        N_G: tl.constexpr = D // 128
+        g_offs = tl.arange(0, N_G)
+        hnf_g = tl.reshape(hn.to(tl.float32), [N_G, 128])
+        enf_g = tl.reshape(en.to(tl.float32), [N_G, 128])
+        sc_h = tl.maximum(tl.max(tl.abs(hnf_g), axis=1) / 448.0, 1.0e-12)
+        sc_e = tl.maximum(tl.max(tl.abs(enf_g), axis=1) / 448.0, 1.0e-12)
+        tl.store(cat_sc_ptr + pid * (2 * N_G) + g_offs, sc_h)
+        tl.store(cat_sc_ptr + pid * (2 * N_G) + N_G + g_offs, sc_e)
+        base_q = cat_fp8_ptr + pid * (2 * D)
+        tl.store(
+            base_q + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(hnf_g / sc_h[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
+        tl.store(
+            base_q + D + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(enf_g / sc_e[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
     else:
         hnf = hn.to(tl.float32)
         enf = en.to(tl.float32)
-        wnf = wn.to(tl.float32)
-        amax = tl.maximum(
-            tl.max(tl.abs(hnf), axis=0),
-            tl.maximum(tl.max(tl.abs(enf), axis=0), tl.max(tl.abs(wnf), axis=0)),
-        )
+        hn_amax = tl.load(hn_amax_ptr + hn_row)
+        amax = tl.maximum(hn_amax, tl.max(tl.abs(enf), axis=0))
         sc = tl.maximum(amax / 448.0, 1.0e-12)
         tl.store(cat_sc_ptr + pid, sc)
-        base_q = cat_fp8_ptr + pid * (3 * D)
+        base_q = cat_fp8_ptr + pid * (2 * D)
         tl.store(
             base_q + d,
             tl.minimum(tl.maximum(hnf / sc, -448.0), 448.0).to(tl.float8e4nv),
@@ -511,128 +421,6 @@ def _tail_noinnov_norm_cat_fp8_kernel(
         tl.store(
             base_q + D + d,
             tl.minimum(tl.maximum(enf / sc, -448.0), 448.0).to(tl.float8e4nv),
-        )
-        tl.store(
-            base_q + 2 * D + d,
-            tl.minimum(tl.maximum(wnf / sc, -448.0), 448.0).to(tl.float8e4nv),
-        )
-
-
-@triton.jit
-def _tail_innov_prep_kernel(
-    tok_ptr,  # [C] int64
-    ehat_ptr,  # [C, 2048] bf16 (stride_ehc)
-    u_ptr,  # [C, 512] fp32/bf16 (stride_uc)
-    emb_ptr,  # [V, 2048] bf16
-    lm_bf16_ptr,  # [V, 2048] bf16 (used iff not USE_FP8_LM)
-    lm_fp8_ptr,  # [V, 2048] fp8e4nv (used iff USE_FP8_LM; pass bf16 dummy when False)
-    lm_sc_ptr,  # [V] fp32 (used iff USE_FP8_LM)
-    en_w_ptr,  # [2048] bf16
-    ln_w_ptr,  # [2048] bf16
-    in_w_ptr,  # [2048] bf16 (innov_norm)
-    sp_w_ptr,  # [512] bf16 (spine_norm)
-    cat_out_ptr,  # [C, 6144] bf16 (writes [2048:6144] once!)
-    ew_max_ptr,  # [C] fp32
-    innov_cat_ptr,  # [C, 2560] bf16
-    V: int,
-    stride_ehc: int,
-    stride_uc: int,
-    eps: float,
-    USE_FP8_LM: tl.constexpr,
-    D: tl.constexpr,
-    DS: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    d = tl.arange(0, D)
-    ds = tl.arange(0, DS)
-
-    tid = tl.load(tok_ptr + pid).to(tl.int64)
-    tid = tl.minimum(tl.maximum(tid, 0), V - 1)
-
-    e = tl.load(emb_ptr + tid * D + d).to(tl.float32)
-    if USE_FP8_LM:
-        w = tl.load(lm_fp8_ptr + tid * D + d).to(tl.float32) * tl.load(lm_sc_ptr + tid)
-    else:
-        w = tl.load(lm_bf16_ptr + tid * D + d).to(tl.float32)
-    eh = tl.load(ehat_ptr + pid * stride_ehc + d).to(tl.float32)
-    u = tl.load(u_ptr + pid * stride_uc + ds).to(tl.float32)
-
-    ew = tl.load(en_w_ptr + d).to(tl.float32)
-    lw = tl.load(ln_w_ptr + d).to(tl.float32)
-    iw = tl.load(in_w_ptr + d).to(tl.float32)
-    sw = tl.load(sp_w_ptr + ds).to(tl.float32)
-
-    en = (e * tl.rsqrt(tl.sum(e * e, axis=0) / D + eps) * ew).to(tl.bfloat16)
-    wn = (w * tl.rsqrt(tl.sum(w * w, axis=0) / D + eps) * lw).to(tl.bfloat16)
-    base_cat = cat_out_ptr + pid * (3 * D)
-    tl.store(base_cat + D + d, en)
-    tl.store(base_cat + 2 * D + d, wn)
-
-    enf = en.to(tl.float32)
-    wnf = wn.to(tl.float32)
-    ew_amax = tl.maximum(tl.max(tl.abs(enf), axis=0), tl.max(tl.abs(wnf), axis=0))
-    tl.store(ew_max_ptr + pid, ew_amax)
-
-    diff = (e - eh).to(tl.bfloat16).to(tl.float32)
-    d_inv = tl.rsqrt(tl.sum(diff * diff, axis=0) / D + eps)
-    u_bf = u.to(tl.bfloat16).to(tl.float32)
-    u_inv = tl.rsqrt(tl.sum(u_bf * u_bf, axis=0) / DS + eps)
-
-    base_in = innov_cat_ptr + pid * (D + DS)
-    tl.store(base_in + d, (diff * d_inv * iw).to(tl.bfloat16))
-    tl.store(base_in + D + ds, (u_bf * u_inv * sw).to(tl.bfloat16))
-
-
-@triton.jit
-def _tail_innov_finish_cat_fp8_kernel(
-    hs_ptr,  # [C, 2048] bf16 (stride_hc)
-    in_delta_ptr,  # [C, 2048] bf16
-    hn_w_ptr,  # [2048] bf16
-    cat_bf16_ptr,  # [C, 6144] bf16 (already holds en, wn at [2048:6144])
-    ew_max_ptr,  # [C] fp32
-    m_out_ptr,  # [C, 2048] bf16 (h_base_s = hs + in_delta)
-    cat_fp8_ptr,  # [C, 6144] fp8e4nv (written iff WRITE_FP8; pass bf16 dummy when False)
-    cat_sc_ptr,  # [C, 1] fp32 (written iff WRITE_FP8)
-    stride_hc: int,
-    eps: float,
-    WRITE_FP8: tl.constexpr,
-    D: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    d = tl.arange(0, D)
-
-    hs = tl.load(hs_ptr + pid * stride_hc + d)
-    dl = tl.load(in_delta_ptr + pid * D + d)
-    hb = (hs + dl).to(tl.bfloat16)
-    tl.store(m_out_ptr + pid * D + d, hb)
-
-    hbf = hb.to(tl.float32)
-    hw = tl.load(hn_w_ptr + d).to(tl.float32)
-    hn = (hbf * tl.rsqrt(tl.sum(hbf * hbf, axis=0) / D + eps) * hw).to(tl.bfloat16)
-
-    base_bf = cat_bf16_ptr + pid * (3 * D)
-    if not WRITE_FP8:
-        tl.store(base_bf + d, hn)
-    else:
-        hnf = hn.to(tl.float32)
-        ew_amax = tl.load(ew_max_ptr + pid)
-        amax = tl.maximum(tl.max(tl.abs(hnf), axis=0), ew_amax)
-        sc = tl.maximum(amax / 448.0, 1.0e-12)
-        tl.store(cat_sc_ptr + pid, sc)
-        enf = tl.load(base_bf + D + d).to(tl.float32)
-        wnf = tl.load(base_bf + 2 * D + d).to(tl.float32)
-        base_q = cat_fp8_ptr + pid * (3 * D)
-        tl.store(
-            base_q + d,
-            tl.minimum(tl.maximum(hnf / sc, -448.0), 448.0).to(tl.float8e4nv),
-        )
-        tl.store(
-            base_q + D + d,
-            tl.minimum(tl.maximum(enf / sc, -448.0), 448.0).to(tl.float8e4nv),
-        )
-        tl.store(
-            base_q + 2 * D + d,
-            tl.minimum(tl.maximum(wnf / sc, -448.0), 448.0).to(tl.float8e4nv),
         )
 
 
@@ -650,6 +438,7 @@ def _add_and_rmsnorm_fp8_kernel(
     eps: float,
     WRITE_FP8: tl.constexpr,
     D: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     d = tl.arange(0, D)
@@ -663,6 +452,17 @@ def _add_and_rmsnorm_fp8_kernel(
     yn = (sf * tl.rsqrt(tl.sum(sf * sf, axis=0) / D + eps) * nw).to(tl.bfloat16)
     if not WRITE_FP8:
         tl.store(norm_bf16_ptr + pid * D + d, yn)
+    elif GROUP128:
+        N_G: tl.constexpr = D // 128
+        ynf_g = tl.reshape(yn.to(tl.float32), [N_G, 128])
+        sc_g = tl.maximum(tl.max(tl.abs(ynf_g), axis=1) / 448.0, 1.0e-12)
+        tl.store(norm_sc_ptr + pid * N_G + tl.arange(0, N_G), sc_g)
+        tl.store(
+            norm_fp8_ptr + pid * D + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(ynf_g / sc_g[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
     else:
         ynf = yn.to(tl.float32)
         sc = tl.maximum(tl.max(tl.abs(ynf), axis=0) / 448.0, 1.0e-12)
@@ -674,55 +474,186 @@ def _add_and_rmsnorm_fp8_kernel(
 
 
 @triton.jit
-def _pfx7_kv_store_and_attn_kernel(
-    qkv_ptr,  # [C, 6144] bf16 (q: 0..2048, k: 2048..4096, v: 4096..6144)
-    k_buf_ptr,  # [C, 16, 7, 128] fp32
-    v_buf_ptr,  # [C, 16, 7, 128] fp32
-    alibi_ptr,  # [16, 7, 7] fp32
-    ao_out_ptr,  # [C, 2048] bf16
+def _pfx7_kv_store_attn_fp8_kernel(
+    qkv_ptr,  # [C, 3 * D] bf16 (q: 0..D, k: D..2D, v: 2D..3D)
+    k_buf_ptr,  # [C, B_MAX, D] fp32
+    v_buf_ptr,  # [C, B_MAX, D] fp32
+    alibi_ptr,  # [NH, B_MAX, B_MAX] fp32
+    ao_bf16_ptr,  # [C, D] bf16 (written iff not WRITE_FP8)
+    ao_fp8_ptr,  # [C, D] fp8e4nv (written iff WRITE_FP8; pass bf16 dummy when False)
+    ao_sc_ptr,  # [C, 1] fp32 (written iff WRITE_FP8)
     STEP_S: tl.constexpr,
     NH: tl.constexpr,
     B_MAX: tl.constexpr,
     HD: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
+    GROUP128: tl.constexpr = False,
 ):
     pid_c = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    d = tl.arange(0, HD)
-    D = NH * HD
+    D: tl.constexpr = NH * HD
+    d = tl.arange(0, D)
 
-    q_off = pid_c * (3 * D) + pid_h * HD + d
-    k_off = pid_c * (3 * D) + D + pid_h * HD + d
-    v_off = pid_c * (3 * D) + 2 * D + pid_h * HD + d
+    base_qkv = pid_c * (3 * D)
+    k_cur = tl.load(qkv_ptr + base_qkv + D + d).to(tl.float32)
+    v_cur = tl.load(qkv_ptr + base_qkv + 2 * D + d).to(tl.float32)
 
-    q = tl.load(qkv_ptr + q_off).to(tl.float32)
-    k_cur = tl.load(qkv_ptr + k_off).to(tl.float32)
-    v_cur = tl.load(qkv_ptr + v_off).to(tl.float32)
-
-    kv_base = ((pid_c * NH + pid_h) * B_MAX) * HD
-    tl.store(k_buf_ptr + kv_base + STEP_S * HD + d, k_cur)
-    tl.store(v_buf_ptr + kv_base + STEP_S * HD + d, v_cur)
+    kv_row = (pid_c * B_MAX + STEP_S) * D
+    tl.store(k_buf_ptr + kv_row + d, k_cur)
+    tl.store(v_buf_ptr + kv_row + d, v_cur)
 
     if STEP_S == 0:
-        tl.store(ao_out_ptr + pid_c * D + pid_h * HD + d, v_cur.to(tl.bfloat16))
+        ao_bf = v_cur.to(tl.bfloat16)
     else:
-        scale = 0.08838834764831845  # 128 ** -0.5
-        m_val = -1.0e30
-        l_sum = 0.0
-        acc = tl.zeros([HD], dtype=tl.float32)
-        alibi_base = (pid_h * B_MAX + STEP_S) * B_MAX
+        q_2d = tl.reshape(tl.load(qkv_ptr + base_qkv + d).to(tl.float32), [NH, HD])
+        scale: tl.constexpr = HD**-0.5
+        m_val = tl.full([NH], -1.0e30, dtype=tl.float32)
+        l_sum = tl.zeros([NH], dtype=tl.float32)
+        acc_2d = tl.zeros([NH, HD], dtype=tl.float32)
+        h_offs = tl.arange(0, NH) * (B_MAX * B_MAX) + STEP_S * B_MAX
+        kv_base = pid_c * B_MAX * D
         for j in tl.static_range(0, STEP_S + 1):
-            kj = tl.load(k_buf_ptr + kv_base + j * HD + d)
-            vj = tl.load(v_buf_ptr + kv_base + j * HD + d)
-            ab = tl.load(alibi_ptr + alibi_base + j)
-            sc = tl.sum(q * kj, axis=0) * scale + ab
+            kj_2d = tl.reshape(tl.load(k_buf_ptr + kv_base + j * D + d), [NH, HD])
+            vj_2d = tl.reshape(tl.load(v_buf_ptr + kv_base + j * D + d), [NH, HD])
+            ab = tl.load(alibi_ptr + h_offs + j)
+            sc = tl.sum(q_2d * kj_2d, axis=1) * scale + ab
             m_new = tl.maximum(m_val, sc)
             alpha = tl.exp(m_val - m_new)
             p_j = tl.exp(sc - m_new)
             l_sum = l_sum * alpha + p_j
-            acc = acc * alpha + p_j * vj
+            acc_2d = acc_2d * alpha[:, None] + p_j[:, None] * vj_2d
             m_val = m_new
-        ao = acc / l_sum
-        tl.store(ao_out_ptr + pid_c * D + pid_h * HD + d, ao.to(tl.bfloat16))
+        ao_bf = tl.reshape(acc_2d / l_sum[:, None], [D]).to(tl.bfloat16)
+
+    if not WRITE_FP8:
+        tl.store(ao_bf16_ptr + pid_c * D + d, ao_bf)
+    elif GROUP128:
+        N_G: tl.constexpr = D // 128
+        aof_g = tl.reshape(ao_bf.to(tl.float32), [N_G, 128])
+        sc_g = tl.maximum(tl.max(tl.abs(aof_g), axis=1) / 448.0, 1.0e-12)
+        tl.store(ao_sc_ptr + pid_c * N_G + tl.arange(0, N_G), sc_g)
+        tl.store(
+            ao_fp8_ptr + pid_c * D + d,
+            tl.reshape(
+                tl.minimum(tl.maximum(aof_g / sc_g[:, None], -448.0), 448.0), [D]
+            ).to(tl.float8e4nv),
+        )
+    else:
+        aof = ao_bf.to(tl.float32)
+        sc_a = tl.maximum(tl.max(tl.abs(aof), axis=0) / 448.0, 1.0e-12)
+        tl.store(ao_sc_ptr + pid_c, sc_a)
+        tl.store(
+            ao_fp8_ptr + pid_c * D + d,
+            tl.minimum(tl.maximum(aof / sc_a, -448.0), 448.0).to(tl.float8e4nv),
+        )
+
+
+@triton.jit
+def _gather_dot_2d_fp8_or_bf16_kernel(
+    x_ptr,  # [N, D] bf16
+    x2_ptr,  # [N, D] bf16 (optional residual added to x iff HAS_X2)
+    w_bf16_ptr,  # [V, D] bf16 (used iff not USE_FP8_W)
+    w_fp8_ptr,  # [V, D] fp8e4nv (used iff USE_FP8_W; pass bf16 dummy when False)
+    w_sc_ptr,  # [V] fp32 (used iff USE_FP8_W)
+    ids_ptr,  # [N, K] int32 or int64
+    mask_ptr,  # [N, K] bool (used iff HAS_MASK)
+    out_ptr,  # [N, K] fp32
+    tmax_val_ptr,  # [N, n_tiles] fp32 (written iff WRITE_TILEMAX)
+    tmax_tok_ptr,  # [N, n_tiles] int64 (written iff WRITE_TILEMAX)
+    V: int,
+    K: int,
+    n_tiles: int,
+    stride_x_n: int,
+    stride_ids_n: int,
+    stride_mask_n: int,
+    NEG_FILL: float,
+    USE_FP8_W: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    WRITE_TILEMAX: tl.constexpr,
+    HAS_X2: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    PACKED_VOCAB: tl.constexpr = False,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = offs_k < K
+
+    raw_ids = tl.load(ids_ptr + pid_n * stride_ids_n + offs_k, mask=k_mask, other=0)
+    tok_ids = raw_ids.to(tl.int64)
+    tok_ids = tl.minimum(tl.maximum(tok_ids, 0), V - 1)
+
+    if PACKED_VOCAB:
+        i = tok_ids.to(tl.int32)
+        weight_ids = (((i // 4) % 243) * 1024 + (i // 972) * 4 + (i & 3)).to(tl.int64)
+    else:
+        weight_ids = tok_ids
+    acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+    x_row_ptr = x_ptr + pid_n * stride_x_n
+    for d_st in range(0, D, BLOCK_D):
+        offs_d = d_st + tl.arange(0, BLOCK_D)
+        xb = tl.load(x_row_ptr + offs_d)
+        if HAS_X2:
+            xb = (xb + tl.load(x2_ptr + pid_n * D + offs_d)).to(tl.bfloat16)
+        x_vec = xb.to(tl.float32)
+        if USE_FP8_W:
+            w_tile = tl.load(
+                w_fp8_ptr + weight_ids[:, None] * D + offs_d[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            w_tile = tl.load(
+                w_bf16_ptr + weight_ids[:, None] * D + offs_d[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        acc += tl.sum(w_tile * x_vec[None, :], axis=1)
+
+    if USE_FP8_W:
+        w_sc = tl.load(w_sc_ptr + weight_ids, mask=k_mask, other=1.0)
+        acc = acc * w_sc
+
+    if HAS_MASK:
+        mv = tl.load(
+            mask_ptr + pid_n * stride_mask_n + offs_k, mask=k_mask, other=False
+        )
+        acc = tl.where(mv, acc, NEG_FILL)
+
+    acc_masked = tl.where(k_mask, acc, -1.0e30)
+    tl.store(out_ptr + pid_n * K + offs_k, acc, mask=k_mask)
+
+    if WRITE_TILEMAX:
+        best_pos = tl.argmax(acc_masked, axis=0)
+        best_val = tl.max(acc_masked, axis=0)
+        best_tok = tl.sum(
+            tok_ids * (tl.arange(0, BLOCK_K) == best_pos).to(tl.int64), axis=0
+        )
+        tl.store(tmax_val_ptr + pid_n * n_tiles + pid_k, best_val)
+        tl.store(tmax_tok_ptr + pid_n * n_tiles + pid_k, best_tok)
+
+
+@triton.jit
+def _reduce_tile_argmax_kernel(
+    tmax_val_ptr,  # [C, N_TILES] fp32
+    tmax_tok_ptr,  # [C, N_TILES] int64
+    cur_tok_ptr,  # [C] int64
+    out_toks_ptr,  # [C, B_MAX] int64
+    STEP_S: int,
+    B_MAX: tl.constexpr,
+    N_TILES: tl.constexpr,
+    PAD_TILES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = tl.arange(0, PAD_TILES)
+    mk = offs < N_TILES
+    vals = tl.load(tmax_val_ptr + pid * N_TILES + offs, mask=mk, other=-1.0e30)
+    toks = tl.load(tmax_tok_ptr + pid * N_TILES + offs, mask=mk, other=0)
+    best_i = tl.argmax(vals, axis=0)
+    best_tok = tl.sum(toks * (offs == best_i).to(tl.int64), axis=0)
+    tl.store(cur_tok_ptr + pid, best_tok)
+    tl.store(out_toks_ptr + pid * B_MAX + STEP_S, best_tok)
 
 
 @triton.jit
@@ -770,11 +701,15 @@ def _cand_topk_topp_sample_kernel(
     m_max = tl.max(logits, axis=0)
     probs = tl.where(logits > -1.0e20, tl.exp(logits - m_max), 0.0)
     p_sum = tl.sum(probs, axis=0)
-    probs = probs / tl.maximum(p_sum, 1.0e-20)
+    # A degenerate draft must emit a point mass, never an all-zero q.
+    probs = tl.where(
+        (p_sum > 0.0) & (p_sum < 1.0e20),
+        probs / tl.maximum(p_sum, 1.0e-20),
+        (offs == 0).to(tl.float32),
+    )
     p_top1 = tl.max(probs, axis=0)
     top1_idx = tl.argmax(probs, axis=0)
 
-    # 1. Exact top_k filter if 0 < tk < K_CAND (24-iter bisection on logit threshold)
     if (tk > 0) & (tk < K_CAND):
         hi = m_max
         lo_k = hi - 40.0
@@ -793,7 +728,6 @@ def _cand_topk_topp_sample_kernel(
     else:
         keep_k = offs < K_CAND
 
-    # 2. Exact top_p filter against candidate probability mass if 0 < tp < 1.0
     if (tp > 0.0) & (tp < 0.999999):
         p_hi = p_top1
         p_lo = 0.0
@@ -806,7 +740,6 @@ def _cand_topk_topp_sample_kernel(
     else:
         keep_p = offs < K_CAND
 
-    # 3. Exact min_p filter relative to top-1 probability if mp > 0.0
     if mp > 0.0:
         keep_mp = (probs >= (mp * p_top1)) | (offs == top1_idx)
     else:
@@ -817,7 +750,6 @@ def _cand_topk_topp_sample_kernel(
     probs = probs / tl.maximum(tl.sum(probs, axis=0), 1.0e-20)
     tl.store(q_base + offs, probs)
 
-    # 4. Inverse-CDF categorical sampling from pre-drawn uniform u in [0, 1)
     u = tl.load(u_rand_ptr + pid * B_MAX + STEP_S)
     cdf = tl.cumsum(probs, axis=0)
     hit = (cdf > u) & (probs > 0.0)
@@ -835,6 +767,17 @@ def _cand_topk_topp_sample_kernel(
 # ============================================================================
 # 4. Zero-Sync Target State & QSA Physical-Slot Commit Kernels (Live SGLang)
 # ============================================================================
+
+
+@triton.jit
+def _clear_gdn_boundary(b34_base, b38_base, bv_base, D: tl.constexpr):
+    # Both layers share one validity mask. Never pair a new tap with the
+    # previous request's data, even if a single layer skipped this forward.
+    d = tl.arange(0, D)
+    for i in tl.static_range(3):
+        tl.store(b34_base + i * D + d, 0.0)
+        tl.store(b38_base + i * D + d, 0.0)
+        tl.store(bv_base + i, False)
 
 
 @triton.jit
@@ -875,14 +818,14 @@ def _commit_extend_states_kernel(
     hv = tl.load(final_hid_ptr + end_row * D + d)
     tl.store(h_prev_pool_ptr + req * D + d, hv)
 
-    if not HAS_GDN:
-        return
-
-    is_cont = tl.load(is_cont_ptr + pid_b).to(tl.int1)
     b34_base = bnd34_pool_ptr + req * (3 * D)
     b38_base = bnd38_pool_ptr + req * (3 * D)
     bv_base = bnd_val_pool_ptr + req * 3
+    if not HAS_GDN:
+        _clear_gdn_boundary(b34_base, b38_base, bv_base, D)
+        return
 
+    is_cont = tl.load(is_cont_ptr + pid_b).to(tl.int1)
     zero_d = tl.zeros([D], dtype=tl.bfloat16)
     old_bv1 = tl.where(is_cont, tl.load(bv_base + 1).to(tl.int1), False)
     old_bv2 = tl.where(is_cont, tl.load(bv_base + 2).to(tl.int1), False)
@@ -941,6 +884,7 @@ def _commit_verify_states_kernel(
     bnd_val_pool_ptr,  # [max_reqs, 3] bool
     B_VER: tl.constexpr,
     D: tl.constexpr,
+    gdn_rows_ptr=None,  # [2] rows written by each hook on this verify forward
 ):
     pid_b = tl.program_id(0)  # 0..bs-1
     pid_t = tl.program_id(1)  # 0 = h_prev + gdn_bnd, 1..5 = aux_prev[0..4]
@@ -959,17 +903,21 @@ def _commit_verify_states_kernel(
         tl.store(aux_pool_ptr + (req * 5 + tap) * D + d, av)
         return
 
-    # pid_t == 0: commit h_prev AND shift+update 3-tap GDN boundary rings & validity flags
     hv = tl.load(final_hid_ptr + win_row * D + d)
     tl.store(h_prev_pool_ptr + req * D + d, hv)
 
-    seq_len = tl.load(new_seqlens_ptr + pid_b)
-    bv_base = bnd_val_pool_ptr + req * 3
-    old_bv1 = tl.load(bv_base + 1).to(tl.int1)
-    old_bv2 = tl.load(bv_base + 2).to(tl.int1)
-
     b34_base = bnd34_pool_ptr + req * (3 * D)
     b38_base = bnd38_pool_ptr + req * (3 * D)
+    bv_base = bnd_val_pool_ptr + req * 3
+    if gdn_rows_ptr is not None:
+        covered = tl.minimum(tl.load(gdn_rows_ptr), tl.load(gdn_rows_ptr + 1))
+        if win_row >= covered:
+            _clear_gdn_boundary(b34_base, b38_base, bv_base, D)
+            return
+
+    seq_len = tl.load(new_seqlens_ptr + pid_b)
+    old_bv1 = tl.load(bv_base + 1).to(tl.int1)
+    old_bv2 = tl.load(bv_base + 2).to(tl.int1)
 
     old34_1 = tl.load(b34_base + 1 * D + d)
     old34_2 = tl.load(b34_base + 2 * D + d)
@@ -1010,12 +958,12 @@ def _commit_verify_states_kernel(
         nbv1 = seq_len >= 2
         nbv2 = seq_len >= 1
 
-    tl.store(b34_base + 0 * D + d, n34_0)
-    tl.store(b34_base + 1 * D + d, n34_1)
-    tl.store(b34_base + 2 * D + d, n34_2)
-    tl.store(b38_base + 0 * D + d, n38_0)
-    tl.store(b38_base + 1 * D + d, n38_1)
-    tl.store(b38_base + 2 * D + d, n38_2)
+    tl.store(b34_base + 0 * D + d, tl.where(nbv0, n34_0, 0.0))
+    tl.store(b34_base + 1 * D + d, tl.where(nbv1, n34_1, 0.0))
+    tl.store(b34_base + 2 * D + d, tl.where(nbv2, n34_2, 0.0))
+    tl.store(b38_base + 0 * D + d, tl.where(nbv0, n38_0, 0.0))
+    tl.store(b38_base + 1 * D + d, tl.where(nbv1, n38_1, 0.0))
+    tl.store(b38_base + 2 * D + d, tl.where(nbv2, n38_2, 0.0))
     tl.store(bv_base + 0, nbv0)
     tl.store(bv_base + 1, nbv1)
     tl.store(bv_base + 2, nbv2)
@@ -1335,6 +1283,82 @@ def _filter_full_vocab_row_step(
     return p
 
 
+# Explicit opt-in for benchmarking. The standard implementation stays the default.
+_verify_backend = os.environ.get("SGLANG_DSPINE2_VERIFY_TOPK", "stock")
+_verify_topk = None
+if _verify_backend in ("flashinfer", "fused") and torch.version.cuda:
+    try:
+        from flashinfer.topk import top_k as _flashinfer_topk
+
+        def _verify_topk(logits):
+            return _flashinfer_topk(logits, 65, sorted=True, dsa_graph_safe=True)
+
+    except (ImportError, OSError):
+        logging.getLogger(__name__).warning(
+            "FlashInfer top_k unavailable, using the DSpine tile sampler"
+        )
+elif _verify_backend == "torch" and torch.version.cuda:
+
+    def _verify_topk(logits):
+        return logits.topk(65, dim=-1, largest=True, sorted=True)
+
+
+@triton.jit
+def _sparse_verify_bound_kernel(
+    values, ids, out, stride_v, stride_i, N_TILES: tl.constexpr
+):
+    # The old bound is max(rank 65 among tile survivors, best discarded value).
+    # If a tile loses a token above global rank 65, its ninth element is in
+    # the global top 64. Otherwise global rank 65 is the bound. Ties exactly
+    # on the boundary are excluded by the existing strict coverage test.
+    row = tl.program_id(0)
+    col = tl.arange(0, 64)
+    token = tl.load(ids + row * stride_i + col).to(tl.int32)
+    tile = (token // 4) % N_TILES  # same interleave as the original tile kernel
+    prior = (tile[:, None] == tile[None, :]) & (col[:, None] > col[None, :])
+    discarded = tl.sum(prior.to(tl.int32), axis=1) >= 8
+    logits = tl.load(values + row * stride_v + col)
+    cutoff = tl.load(values + row * stride_v + 64)
+    bound = tl.max(tl.where(discarded, logits, -float("inf")), axis=0)
+    tl.store(out + row, tl.maximum(cutoff, bound))
+
+
+def _reject_shortlist(tgt_ids, p_tgt, y_prop, c_ids64, q_cand, u_acc, u_bon):
+    """Apply the acceptance ratio and sample the residual on a known support."""
+    bs, gamma, K_cand = c_ids64.shape
+    K_t = tgt_ids.shape[-1]
+    p_y = (
+        p_tgt[:, :gamma, :] * (tgt_ids[:, :gamma, :] == y_prop.unsqueeze(-1)).float()
+    ).sum(dim=-1)
+    q_y = (q_cand * (c_ids64 == y_prop.unsqueeze(-1)).float()).sum(dim=-1)
+
+    acc_ok = u_acc < (p_y / q_y.clamp_min(1.0e-20)).clamp_max(1.0)
+    accept_len = acc_ok.to(torch.int32).cumprod(dim=1).sum(dim=1).to(torch.int32)
+
+    s_b = accept_len.to(torch.int64)
+    p_b = p_tgt.gather(1, s_b.view(bs, 1, 1).expand(bs, 1, K_t)).squeeze(1)
+    ids_b = tgt_ids.gather(1, s_b.view(bs, 1, 1).expand(bs, 1, K_t)).squeeze(1)
+
+    s_clamped = s_b.clamp_max(gamma - 1)
+    c_b = c_ids64.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(1)
+    q_b = q_cand.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(1)
+
+    # Do not let the global matmul precision setting round the subtracted q.
+    match = ids_b.unsqueeze(2) == c_b.unsqueeze(1)
+    q_supp = torch.where(match, q_b.unsqueeze(1), 0.0).sum(-1, dtype=torch.float32)
+    q_supp = torch.where((s_b < gamma).unsqueeze(1), q_supp, torch.zeros_like(q_supp))
+
+    res_p = (p_b - q_supp).clamp_min(0.0)
+    res_sum = res_p.sum(dim=-1, keepdim=True)
+    res_norm = torch.where(res_sum > 1.0e-12, res_p / res_sum.clamp_min(1.0e-20), p_b)
+    bon_id_order = ids_b.argsort(dim=-1)
+    ids_b = ids_b.gather(1, bon_id_order)
+    res_norm = res_norm.gather(1, bon_id_order)
+    chosen_col = _sample_categorical_from_cdf(res_norm, u_bon)
+    bonus = ids_b.gather(1, chosen_col.unsqueeze(1)).squeeze(1)
+    return accept_len, bonus
+
+
 def lossless_sparse_rejection_sample(
     *,
     candidates: torch.Tensor,  # [bs, B_ver=8] int64 ([x_a, y_0..y_6])
@@ -1353,30 +1377,32 @@ def lossless_sparse_rejection_sample(
     _coins: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     _graph: Optional[torch.cuda.CUDAGraph] = None,
     _covered_out: Optional[torch.Tensor] = None,
+    _joint: bool = False,
+    _torch_backend: bool = False,
+    _torch_simple: bool = False,
+    _need_min_p: Optional[bool] = None,
+    _deterministic: bool = False,
+    _mask_capture=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Zero-JIT, zero-CPU-sync-on-fallback, 100% lossless blockwise speculative rejection + residual sampler.
-
-    Covers:
-      - Fast Path A (certified `top-K_t` shortlist where every row's active support lies strictly above
-        the exact maximum excluded logit `M_outside = max(max_t tile_rem_max[t], s1_top_{K_t+1})`):
-        Single HBM pass `_vocab_tile_topk_and_lse_kernel` computes exact full-vocab LSE, per-tile top-8
-        candidates, and exact per-tile remainder bounds; ties break deterministically by ascending token ID.
-      - Fast Path B (untruncated full-vocab pure temperature sampling: `top_k <= 0, top_p == 1, min_p == 0`):
-        Uses the exact `lse_full` from the single-pass scan to accept in O(1) memory, and materializes only
-        the 1 bonus row per request `[bs, V]` with vectorized `scatter_add_`.
-      - Exact Fallback C (rows with >8 active peaks in a single tile, boundary ties at `M_outside`, or
-        high-entropy `top_p`/`top_k > 512` rows whose active support exceeds `K_t`):
-        Processes `[bs, V]` one proposal step at a time with stable descending logit sort and vectorized
-        residual `scatter_add_`.
-    """
+    """Blockwise rejection sampling with a certified shortlist and dense fallback."""
     bs, B_ver = candidates.shape
     gamma = B_ver - 1
     V = target_logits.shape[-1]
     dev = candidates.device
     if min_ps is None:
         min_ps = torch.zeros_like(temps)
+        _need_min_p = False
+    if _joint and _need_min_p is None:
+        # Only direct eager callers lack SamplingBatchInfo's host flag.
+        _need_min_p = bool((min_ps > 0).any())
 
     N_ver = bs * B_ver
+    # The tile kernels advance one row per verification position. A 3-D
+    # [bs, width, vocab] input would use a stride that is width times too large.
+    if target_logits.ndim != 2 or target_logits.shape[0] != N_ver or V == 0:
+        raise ValueError("target_logits must have shape [bs * width, vocab]")
+    if target_logits.stride(1) != 1:
+        target_logits = target_logits.contiguous()
     BLOCK_V = 1024
     TOP_T = 8
     N_TILES = (V + BLOCK_V - 1) // BLOCK_V  # 243 -> 1944 candidates for V=248320
@@ -1388,99 +1414,255 @@ def lossless_sparse_rejection_sample(
     max_shortlist = N_TILES * TOP_T
     K_t = min(desired_k_t, V, max_shortlist - 1) if V > TOP_T else 0
 
-    if stage1_vals_buf.numel() < N_ver * max_shortlist:
-        s1_v = torch.empty((N_ver, max_shortlist), device=dev, dtype=torch.float32)
-        s1_i = torch.empty((N_ver, max_shortlist), device=dev, dtype=torch.int32)
+    # A large/unbounded k in a mixed batch must not silently change the
+    # tie policy of the other requests. Only a bounded homogeneous layout
+    # may enter the fast sampler; otherwise use the same dense joint law.
+    # FlashInfer's min-p mode first renormalizes top-p, then top-k for the
+    # entire batch. The shortlist cannot reproduce these FP32 boundaries.
+    # A mask also needs the actual target probabilities before rejection.
+    if (
+        _mask_capture is not None
+        or _torch_backend
+        or (_joint and _need_min_p)
+        or (
+            _joint
+            and not (
+                0 < max_req_top_k <= 64
+                and K_t == 64
+                and B_ver == 8
+                and V == 248320
+                and target_logits.dtype == torch.float32
+                and target_logits.is_contiguous()
+                and all(
+                    t.device == dev and t.is_contiguous() and t.numel() == bs
+                    for t in (top_ks, top_ps, temps, min_ps, is_greedy)
+                )
+            )
+        )
+    ):
+        if _covered_out is not None:
+            _covered_out.fill_(False)
+        if _coins is not None:
+            u_acc, u_bon = _coins
+        else:
+            u_acc = torch.empty((bs, gamma), device=dev).uniform_(generator=rng)
+            u_bon = torch.empty((bs, 1), device=dev).uniform_(generator=rng)
+        if (
+            _torch_backend
+            and _mask_capture is None
+            and 0 < max_req_top_k <= min(V, 512)
+        ):
+            # Use the native batch width and K at each step. Changing them
+            # may change the selected IDs at a tied top-k boundary.
+            from .torch_filter import torch_support
+
+            steps = target_logits.view(bs, B_ver, V).unbind(1)
+            support = [
+                torch_support(
+                    row, temps, top_ks, top_ps, min_ps, max_top_k=max_req_top_k
+                )
+                for row in steps
+            ]
+            ids, weights = (torch.stack(cols, 1) for cols in zip(*support))
+            weights.div_(weights.sum(-1, keepdim=True))
+            return _reject_shortlist(
+                ids, weights, candidates[:, 1:], cand_ids.long(), q_cand, u_acc, u_bon
+            )
+        return _full_vocab(
+            target_logits.contiguous(),
+            candidates,
+            temps,
+            top_ks,
+            top_ps,
+            min_ps,
+            is_greedy,
+            None,
+            q_cand,
+            cand_ids.long(),
+            candidates[:, 1:],
+            u_acc,
+            u_bon,
+            bounded=True,
+            joint=_joint,
+            native_min_p=_need_min_p,
+            deterministic=_deterministic,
+            mask_capture=_mask_capture,
+            torch_backend=_torch_backend,
+            torch_simple=_torch_simple,
+            torch_max_top_k=max_req_top_k if max_req_top_k > 0 else None,
+        )
+
+    global_topk = (
+        _verify_topk is not None
+        and 0 < max_req_top_k <= 64
+        and K_t == 64
+        and B_ver == 8
+        and V == 248320
+        and target_logits.is_cuda
+        and target_logits.dtype == torch.float32
+        and target_logits.is_contiguous()
+    )
+    fused_result = None
+    if (
+        _verify_backend == "fused"
+        and 0 < max_req_top_k <= 64
+        and K_t == 64
+        and B_ver == 8
+        and V == 248320
+        and target_logits.is_cuda
+        and target_logits.dtype == torch.float32
+        and target_logits.is_contiguous()
+        and target_logits.data_ptr() % 16 == 0
+        and torch.version.cuda
+    ):
+        from .verify_cuda import dispatch
+
+        fused_result = dispatch(
+            target_logits, temps, top_ks, top_ps, min_ps, is_greedy, _joint
+        )
+    if fused_result is not None:
+        tgt_ids, p_raw, counts, lse_full, _, _, _, joint_weights, covered = fused_result
+        if not _joint:
+            strict_gt = torch.arange(64, device=dev)[None, None, :] < counts[..., None]
     else:
-        s1_v = stage1_vals_buf.view(-1)[: N_ver * max_shortlist].view(
-            N_ver, max_shortlist
-        )
-        s1_i = stage1_ids_buf.view(-1)[: N_ver * max_shortlist].view(
-            N_ver, max_shortlist
-        )
-    tile_lse = torch.empty((N_ver, N_TILES), device=dev, dtype=torch.float32)
-    tile_rem_max = torch.empty((N_ver, N_TILES), device=dev, dtype=torch.float32)
+        if global_topk:
+            # LSE only. No scratch reads/writes with TOP_T=0.
+            s1_v, s1_i = stage1_vals_buf, stage1_ids_buf
+        elif (
+            min(stage1_vals_buf.numel(), stage1_ids_buf.numel()) < N_ver * max_shortlist
+        ):
+            s1_v = torch.empty((N_ver, max_shortlist), device=dev, dtype=torch.float32)
+            s1_i = torch.empty((N_ver, max_shortlist), device=dev, dtype=torch.int32)
+        else:
+            s1_v = stage1_vals_buf.view(-1)[: N_ver * max_shortlist].view(
+                N_ver, max_shortlist
+            )
+            s1_i = stage1_ids_buf.view(-1)[: N_ver * max_shortlist].view(
+                N_ver, max_shortlist
+            )
+        tile_lse = torch.empty((N_ver, N_TILES), device=dev, dtype=torch.float32)
+        tile_rem_max = torch.empty((N_ver, N_TILES), device=dev, dtype=torch.float32)
 
-    lg_in = (
-        target_logits
-        if target_logits.dtype in (torch.bfloat16, torch.float32)
-        else target_logits.to(torch.bfloat16)
-    )
-    _vocab_tile_topk_and_lse_kernel[(N_ver, N_TILES)](
-        lg_in,
-        temps,
-        s1_v,
-        s1_i,
-        tile_lse,
-        tile_rem_max,
-        V,
-        lg_in.stride(0),
-        B_VER=B_ver,
-        N_TILES=N_TILES,
-        BLOCK_V=BLOCK_V,
-        TOP_T=TOP_T,
-        num_warps=4,
-    )
-
-    lse_max = tile_lse.amax(dim=-1, keepdim=True)
-    safe_lse_max = torch.where(
-        torch.isfinite(lse_max), lse_max, torch.zeros_like(lse_max)
-    )
-    lse_full = (
-        safe_lse_max
-        + torch.log(
-            torch.exp(tile_lse - safe_lse_max)
-            .sum(dim=-1, keepdim=True)
-            .clamp_min(1.0e-30)
+        lg_in = (
+            target_logits
+            if target_logits.dtype in (torch.bfloat16, torch.float32)
+            else target_logits.to(torch.bfloat16)
         )
-    ).view(bs, B_ver, 1)
+        _vocab_tile_topk_and_lse_kernel[(N_ver, N_TILES)](
+            lg_in,
+            temps,
+            s1_v,
+            s1_i,
+            tile_lse,
+            tile_rem_max,
+            V,
+            lg_in.stride(0),
+            B_VER=B_ver,
+            N_TILES=N_TILES,
+            BLOCK_V=BLOCK_V,
+            TOP_T=0 if global_topk else TOP_T,
+            num_warps=4,
+        )
+
+        lse_max = tile_lse.amax(dim=-1, keepdim=True)
+        safe_lse_max = torch.where(
+            torch.isfinite(lse_max), lse_max, torch.zeros_like(lse_max)
+        )
+        lse_full = (
+            safe_lse_max
+            + torch.log(
+                torch.exp(tile_lse - safe_lse_max)
+                .sum(dim=-1, keepdim=True)
+                .clamp_min(1.0e-30)
+            )
+        ).view(bs, B_ver, 1)
+
+        if K_t >= 1:
+            if global_topk:
+                top_v, top_i = _verify_topk(target_logits)
+                m_outside = torch.empty((bs, B_ver), device=dev, dtype=torch.float32)
+                _sparse_verify_bound_kernel[(N_ver,)](
+                    top_v,
+                    top_i,
+                    m_outside,
+                    top_v.stride(0),
+                    top_i.stride(0),
+                    N_TILES=N_TILES,
+                    num_warps=4,
+                )
+                tgt_vals = top_v[:, :K_t].view(bs, B_ver, K_t)
+                tgt_ids = top_i[:, :K_t].to(torch.int64).view(bs, B_ver, K_t)
+            else:
+                top_v_plus1, rel_i_plus1 = s1_v.topk(
+                    K_t + 1, dim=-1, largest=True, sorted=True
+                )
+                s1_k_plus_1 = top_v_plus1[:, K_t].view(bs, B_ver)
+                rem_global_max = tile_rem_max.amax(dim=-1).view(bs, B_ver)
+                m_outside = torch.maximum(rem_global_max, s1_k_plus_1)
+
+                tgt_vals = top_v_plus1[:, :K_t].view(bs, B_ver, K_t)
+                tgt_ids = (
+                    s1_i.gather(1, rel_i_plus1[:, :K_t])
+                    .to(torch.int64)
+                    .view(bs, B_ver, K_t)
+                )
+
+            id_order = tgt_ids.argsort(dim=-1)
+            tgt_ids = tgt_ids.gather(-1, id_order)
+            tgt_vals = tgt_vals.gather(-1, id_order)
+            val_order = tgt_vals.argsort(dim=-1, descending=True, stable=True)
+            tgt_vals = tgt_vals.gather(-1, val_order)
+            tgt_ids = tgt_ids.gather(-1, val_order)
+
+            temps_3d = temps.view(bs, 1, 1).clamp_min(1.0e-5)
+            scaled = tgt_vals / temps_3d
+            p_raw = torch.exp(scaled - lse_full)
+
+            strict_gt = tgt_vals > m_outside.unsqueeze(-1)
+            n_gt = strict_gt.to(torch.int32).sum(dim=-1)
+            p_gt = (p_raw * strict_gt.to(torch.float32)).sum(dim=-1)
+            p_out = torch.exp(
+                m_outside / temps.view(bs, 1).clamp_min(1.0e-5) - lse_full.squeeze(-1)
+            )
+
+            gr_cov = is_greedy.view(bs, 1) & (n_gt >= 1)
+            tk_2d = top_ks.view(bs, 1)
+            tp_2d = top_ps.view(bs, 1)
+            mp_2d = min_ps.view(bs, 1)
+            tk_cov = (tk_2d > 0) & (tk_2d <= n_gt)
+            margin = (
+                (4.0e-6 + 2.4e-7 * lse_full.squeeze(-1).abs()).clamp_min(1.0e-5)
+                if _joint
+                else 1.0e-5
+            )
+            tp_cov = (n_gt >= 1) & (tp_2d < 0.999999) & (p_gt > (tp_2d + margin))
+            mp_cov = (
+                (n_gt >= 1)
+                & (mp_2d > 0.0)
+                & (p_out < (p_raw[..., 0] * mp_2d * (1.0 - margin)))
+            )
+            zero_tail_cov = (n_gt >= 1) & (p_out == 0.0)
+            covered = (gr_cov | tk_cov | tp_cov | mp_cov | zero_tail_cov).all()
+
+    use_joint = _joint
+    if use_joint and fused_result is None:
+        from .joint_filter import filter_shortlist
+
+        joint_weights, safe_rows = filter_shortlist(
+            p_raw,
+            strict_gt,
+            top_ks,
+            top_ps,
+            min_ps,
+            is_greedy,
+            lse_full,
+            logits=tgt_vals,
+            temps=temps,
+            boundary=m_outside,
+        )
+        covered = covered & safe_rows.all()
 
     if K_t >= 1:
-        top_v_plus1, rel_i_plus1 = s1_v.topk(K_t + 1, dim=-1, largest=True, sorted=True)
-        s1_k_plus_1 = top_v_plus1[:, K_t].view(bs, B_ver)
-        rem_global_max = tile_rem_max.amax(dim=-1).view(bs, B_ver)
-        # Exact maximum logit of every vocabulary token excluded from the top-K_t shortlist.
-        m_outside = torch.maximum(rem_global_max, s1_k_plus_1)
-
-        tgt_vals = top_v_plus1[:, :K_t].view(bs, B_ver, K_t)
-        tgt_ids = (
-            s1_i.gather(1, rel_i_plus1[:, :K_t]).to(torch.int64).view(bs, B_ver, K_t)
-        )
-
-        # Break any logit ties deterministically by ascending token ID, matching full-vocab stable sort.
-        id_order = tgt_ids.argsort(dim=-1)
-        tgt_ids = tgt_ids.gather(-1, id_order)
-        tgt_vals = tgt_vals.gather(-1, id_order)
-        val_order = tgt_vals.argsort(dim=-1, descending=True, stable=True)
-        tgt_vals = tgt_vals.gather(-1, val_order)
-        tgt_ids = tgt_ids.gather(-1, val_order)
-
-        temps_3d = temps.view(bs, 1, 1).clamp_min(1.0e-5)
-        scaled = tgt_vals / temps_3d
-        p_raw = torch.exp(
-            scaled - lse_full
-        )  # Exact full-vocab probabilities of certified top-K_t tokens
-
-        strict_gt = tgt_vals > m_outside.unsqueeze(-1)
-        n_gt = strict_gt.to(torch.int32).sum(dim=-1)
-        p_gt = (p_raw * strict_gt.to(torch.float32)).sum(dim=-1)
-        p_out = torch.exp(
-            m_outside / temps.view(bs, 1).clamp_min(1.0e-5) - lse_full.squeeze(-1)
-        )
-
-        gr_cov = is_greedy.view(bs, 1) & (n_gt >= 1)
-        tk_2d = top_ks.view(bs, 1)
-        tp_2d = top_ps.view(bs, 1)
-        mp_2d = min_ps.view(bs, 1)
-        tk_cov = (tk_2d > 0) & (tk_2d <= n_gt)
-        tp_cov = (n_gt >= 1) & (tp_2d < 0.999999) & (p_gt > (tp_2d + 1.0e-5))
-        mp_cov = (
-            (n_gt >= 1)
-            & (mp_2d > 0.0)
-            & (p_out < (p_raw[..., 0] * mp_2d * (1.0 - 1.0e-5)))
-        )
-        zero_tail_cov = (n_gt >= 1) & (p_out == 0.0)
-        covered = (gr_cov | tk_cov | tp_cov | mp_cov | zero_tail_cov).all()
         if _covered_out is not None:
             _covered_out.copy_(covered)
         # During capture always record the shortlist computation. The device
@@ -1500,63 +1682,29 @@ def lossless_sparse_rejection_sample(
         )
     y_prop = candidates[:, 1:]  # [bs, 7]
     c_ids64 = cand_ids.to(torch.int64)
-    K_cand = c_ids64.shape[-1]
-
     if use_shortlist:
         ranks = torch.arange(K_t, device=dev, dtype=torch.int32).view(1, 1, K_t)
-        tk_eff = torch.where(top_ks > 0, top_ks, K_t + 1).view(bs, 1, 1)
-        cum_p = p_raw.cumsum(dim=-1)
-        rm_k = ranks >= tk_eff
-        rm_p = (cum_p - p_raw) > top_ps.view(bs, 1, 1)
-        rm_mp = p_raw < (p_raw[..., :1] * min_ps.view(bs, 1, 1))
-        rm = rm_k | rm_p | rm_mp | (~strict_gt)
-        rm[..., 0] = False
+        if use_joint:
+            p_tgt = joint_weights
+        else:
+            tk_eff = torch.where(top_ks > 0, top_ks, K_t + 1).view(bs, 1, 1)
+            cum_p = p_raw.cumsum(dim=-1)
+            rm_k = ranks >= tk_eff
+            rm_p = (cum_p - p_raw) > top_ps.view(bs, 1, 1)
+            rm_mp = p_raw < (p_raw[..., :1] * min_ps.view(bs, 1, 1))
+            rm = rm_k | rm_p | rm_mp | (~strict_gt)
+            rm[..., 0] = False
 
-        p_tgt = p_raw.masked_fill(rm, 0.0)
+            p_tgt = p_raw.masked_fill(rm, 0.0)
         p_tgt = p_tgt / p_tgt.sum(dim=-1, keepdim=True).clamp_min(1.0e-20)
 
         gr_m = is_greedy.view(bs, 1, 1)
         one_hot0 = (ranks == 0).to(torch.float32).expand_as(p_tgt)
         p_tgt = torch.where(gr_m, one_hot0, p_tgt)
 
-        p_y = (
-            p_tgt[:, :gamma, :]
-            * (tgt_ids[:, :gamma, :] == y_prop.unsqueeze(-1)).float()
-        ).sum(dim=-1)
-        q_y = (q_cand * (c_ids64 == y_prop.unsqueeze(-1)).float()).sum(dim=-1)
-
-        acc_ok = u_acc < (p_y / q_y.clamp_min(1.0e-20)).clamp_max(1.0)
-        accept_len = acc_ok.to(torch.int32).cumprod(dim=1).sum(dim=1).to(torch.int32)
-
-        s_b = accept_len.to(torch.int64)
-        p_b = p_tgt.gather(1, s_b.view(bs, 1, 1).expand(bs, 1, K_t)).squeeze(1)
-        ids_b = tgt_ids.gather(1, s_b.view(bs, 1, 1).expand(bs, 1, K_t)).squeeze(1)
-
-        s_clamped = s_b.clamp_max(gamma - 1)
-        c_b = c_ids64.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(
-            1
+        accept_len, bonus = _reject_shortlist(
+            tgt_ids, p_tgt, y_prop, c_ids64, q_cand, u_acc, u_bon
         )
-        q_b = q_cand.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(
-            1
-        )
-
-        match = (ids_b.unsqueeze(2) == c_b.unsqueeze(1)).to(torch.float32)
-        q_supp = torch.bmm(match, q_b.unsqueeze(-1)).squeeze(-1)
-        q_supp = torch.where(
-            (s_b < gamma).unsqueeze(1), q_supp, torch.zeros_like(q_supp)
-        )
-
-        res_p = (p_b - q_supp).clamp_min(0.0)
-        res_sum = res_p.sum(dim=-1, keepdim=True)
-        res_norm = torch.where(
-            res_sum > 1.0e-12, res_p / res_sum.clamp_min(1.0e-20), p_b
-        )
-        # Order support by ascending token ID so inverse-CDF matches full-vocab Fallback C on identical RNG coins.
-        bon_id_order = ids_b.argsort(dim=-1)
-        ids_b = ids_b.gather(1, bon_id_order)
-        res_norm = res_norm.gather(1, bon_id_order)
-        chosen_col = _sample_categorical_from_cdf(res_norm, u_bon)
-        bonus = ids_b.gather(1, chosen_col.unsqueeze(1)).squeeze(1)
         if _graph is not None:
             # A failed certificate invalidates the *whole batch*. Keep exactly
             # the upstream full-vocabulary fallback and reuse both RNG tensors.
@@ -1578,6 +1726,8 @@ def lossless_sparse_rejection_sample(
                     u_acc,
                     u_bon,
                     bounded=True,
+                    joint=use_joint,
+                    deterministic=_deterministic,
                 )
                 accept_len.copy_(full_len)
                 bonus.copy_(full_bonus)
@@ -1600,6 +1750,8 @@ def lossless_sparse_rejection_sample(
         u_acc,
         u_bon,
         bounded=False,
+        joint=use_joint,
+        deterministic=_deterministic,
     )
 
 
@@ -1619,14 +1771,21 @@ def _full_vocab(
     u_bon,
     *,
     bounded,
+    joint=False,
+    torch_backend=False,
+    torch_simple=False,
+    torch_max_top_k=None,
+    native_min_p=False,
+    deterministic=False,
+    mask_capture=None,
 ):
     bs, B_ver = candidates.shape
     V, gamma, K_cand = target_logits.shape[-1], B_ver - 1, c_ids64.shape[-1]
     dev = candidates.device
     # Fast Path B: Pure untruncated full-vocab temperature sampling (no top_k, no top_p < 1, no min_p > 0)
     lg_3d = target_logits.view(bs, B_ver, V)
-    need_sort = bounded or bool(((top_ks > 0) | (top_ps < 0.999999)).any())
-    need_min_p = not bounded and bool((min_ps > 0.0).any())
+    need_sort = bounded or joint or bool(((top_ks > 0) | (top_ps < 0.999999)).any())
+    need_min_p = not need_sort and bool((min_ps > 0.0).any())
 
     if not need_sort and not need_min_p:
         y_lg = lg_3d[:, :gamma, :].gather(-1, y_prop.unsqueeze(-1)).squeeze(-1).float()
@@ -1644,27 +1803,54 @@ def _full_vocab(
 
         s_b = accept_len.to(torch.int64)
         lg_bon = lg_3d.gather(1, s_b.view(bs, 1, 1).expand(bs, 1, V)).squeeze(1)
-        lse_bon = lse_full.gather(1, s_b.view(bs, 1, 1)).squeeze(1)  # [bs, 1]
+        lse_bon = lse_full.gather(1, s_b.view(bs, 1, 1)).squeeze(1)
         p_b = torch.exp(lg_bon.float() / temps.view(bs, 1).clamp_min(1.0e-5) - lse_bon)
         if bool(is_greedy.any()):
-            top1_bon = lg_bon.argmax(dim=-1, keepdim=True)  # [bs, 1]
+            top1_bon = lg_bon.argmax(dim=-1, keepdim=True)
             one_hot_b = torch.zeros_like(p_b).scatter_(1, top1_bon, 1.0)
             p_b = torch.where(is_greedy.view(bs, 1), one_hot_b, p_b)
     else:
-        # Exact Fallback C: Step-wise `[bs, V]` filtering (8x smaller peak VRAM than 3D `[bs, 8, V]` sort)
         p_y_cols = []
         p_steps = []
         for s in range(B_ver):
-            p_s = _filter_full_vocab_row_step(
-                lg_3d[:, s, :],
-                temps,
-                top_ks,
-                top_ps,
-                min_ps,
-                is_greedy,
-                need_sort=need_sort,
-                always_mask=bounded,
-            )
+            if torch_backend:
+                from .torch_filter import dense_torch
+
+                p_s = dense_torch(
+                    lg_3d[:, s, :],
+                    temps,
+                    top_ks,
+                    top_ps,
+                    min_ps,
+                    max_top_k=torch_max_top_k,
+                    simple=torch_simple,
+                )
+            elif joint:
+                from .joint_filter import dense_joint
+
+                p_s = dense_joint(
+                    lg_3d[:, s, :],
+                    temps,
+                    top_ks,
+                    top_ps,
+                    min_ps,
+                    is_greedy,
+                    need_min_p=native_min_p,
+                    deterministic=deterministic,
+                )
+            else:
+                p_s = _filter_full_vocab_row_step(
+                    lg_3d[:, s, :],
+                    temps,
+                    top_ks,
+                    top_ps,
+                    min_ps,
+                    is_greedy,
+                    need_sort=need_sort,
+                    always_mask=bounded,
+                )
+            if mask_capture is not None:
+                mask_capture.record(p_s)
             p_steps.append(p_s)
             if s < gamma:
                 p_y_cols.append(p_s.gather(1, y_prop[:, s : s + 1]).squeeze(1))
@@ -1678,7 +1864,6 @@ def _full_vocab(
         for s in range(B_ver):
             p_b = torch.where((s_b == s).unsqueeze(1), p_steps[s], p_b)
 
-    # Vectorized residual subtraction `(p_b - q_b)_+` with ZERO `.item()` CPU syncs!
     s_clamped = s_b.clamp_max(gamma - 1)
     c_b = c_ids64.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(1)
     q_b = q_cand.gather(1, s_clamped.view(bs, 1, 1).expand(bs, 1, K_cand)).squeeze(1)
