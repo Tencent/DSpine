@@ -1,4 +1,4 @@
-"""Two Metal kernels that use packed (affine, group 64) vocabulary rows without unpacking them to memory."""
+"""Metal kernels for the vocabulary: scores of selected packed (affine, group 64) rows, and the shortlist."""
 
 from __future__ import annotations
 
@@ -31,26 +31,6 @@ _DOT = r"""
   for (uint i = 0; i < 64; ++i) acc += float(bfloat(sc * float(unpack<BITS>(r, i)) + bi)) * xp[i];
   acc = simd_sum(acc);
   if (g == 0) out[s * KN + k] = acc;
-"""
-
-# out[s, c] = sum over k in chunk c of p[s, k] * row[ids[s, k]]; a thread owns 16 of the H columns
-_MIX = r"""
-  uint t = thread_position_in_grid.x, c = thread_position_in_grid.y, s = thread_position_in_grid.z;
-  constexpr uint RB = H / 8 * BITS;
-  uint g = t / 4, o = (t % 4) * 16;
-  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-  for (uint k = c * CH; k < min((c + 1) * CH, uint(KN)); ++k) {
-    float pk = p[s * KN + k];
-    if (pk == 0) continue;
-    size_t id = ids[s * KN + k];
-    const device uint8_t* r = (const device uint8_t*)w + id * RB + g * 8 * BITS;
-    float sc = float(scales[id * 32 + g]), bi = float(biases[id * 32 + g]);
-    #define V4(b) float4(bfloat4(sc * float4(unpack<BITS>(r, o + b), unpack<BITS>(r, o + b + 1), \
-                                             unpack<BITS>(r, o + b + 2), unpack<BITS>(r, o + b + 3)) + bi))
-    a0 += pk * V4(0); a1 += pk * V4(4); a2 += pk * V4(8); a3 += pk * V4(12);
-  }
-  device float* d = out + (s * NC + c) * H + t * 16;
-  for (uint i = 0; i < 4; ++i) { d[i] = a0[i]; d[4 + i] = a1[i]; d[8 + i] = a2[i]; d[12 + i] = a3[i]; }
 """
 
 # top TN of each of NT interleaved vocabulary tiles (tile t holds ids (g * NT + t) * 4 + 0..3), so the
@@ -125,33 +105,6 @@ def gather_dot(q: dict, ids: mx.array, x: mx.array) -> mx.array:
         output_shapes=[(S, K)],
         output_dtypes=[mx.float32],
     )[0]
-
-
-def gather_mix(q: dict, ids: mx.array, p: mx.array, hidden: int) -> mx.array:
-    """ids, p [S, K] -> [S, H] fp32: sum_k p[s, k] row(ids[s, k])."""
-    S, K = ids.shape
-    ch, nc = 32, -(-K // 32)
-    part = _kernel("gmix", _MIX, ["w", "scales", "biases", "ids", "p"])(
-        inputs=[
-            q["weight"],
-            q["scales"],
-            q["biases"],
-            ids.astype(mx.int32),
-            p.astype(mx.float32),
-        ],
-        template=[
-            ("BITS", q["bits"]),
-            ("H", hidden),
-            ("KN", K),
-            ("CH", ch),
-            ("NC", nc),
-        ],
-        grid=(hidden // 16, nc, S),
-        threadgroup=(hidden // 16, 1, 1),
-        output_shapes=[(S, nc, hidden)],
-        output_dtypes=[mx.float32],
-    )[0]
-    return mx.sum(part, axis=1)
 
 
 def shortlist(logits: mx.array, k: int) -> mx.array:

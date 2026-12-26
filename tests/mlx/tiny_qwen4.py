@@ -22,10 +22,7 @@ CFG = DSpine2Config(
     gdn_v_heads=4,
     gdn_head_dim=128,
     qsp_core_k=64,
-    qsp_num_clusters=8,
-    qsp_cluster_cap=16,
     qsp_spine_dim=64,
-    tail_num_heads=4,
     k_sel=64,
     w_loc=16,
     pass1_topk_cand=32,
@@ -55,45 +52,27 @@ def checkpoint(seed=0):
         "context_norm.weight": (H,),
         "layer_fusion_weights": (5, 6),
         "norm.weight": (H,),
-        "bridge.raw_inv_temp": (4,),
-        "bridge.write_scales": (4,),
-        "bridge.steer_scales": (4,),
-        "bridge.read_res_scales": (4,),
-        "bridge.gate_biases": (4, S),
-        "bridge.rec_gate_biases": (3, S),
-        "bridge.innov_norm.weight": (H,),
-        "bridge.spine_norm.weight": (S,),
-        "bridge.innov_down.weight": (R, H + S),
-        "bridge.innov_up.weight": (H, R),
+        "bridge.raw_inv_temp": (2,),
+        "bridge.write_scales": (2,),
+        "bridge.read_res_scales": (2,),
         "tail_corrector.h_norm.weight": (H,),
         "tail_corrector.embed_norm.weight": (H,),
-        "tail_corrector.lm_norm.weight": (H,),
-        "tail_corrector.pfx_norm.weight": (H,),
-        "tail_corrector.gate_proj.weight": (H, 3 * H),
-        "tail_corrector.up_proj.weight": (H, 3 * H),
-        "tail_corrector.down_proj.weight": (H, H),
-        "tail_corrector.pfx_o.weight": (H, H),
-        **{f"tail_corrector.pfx_{x}.weight": (H, H) for x in "qkv"},
+        "tail_corrector.gate_proj.weight": (2 * H, 2 * H),
+        "tail_corrector.up_proj.weight": (2 * H, 2 * H),
+        "tail_corrector.down_proj.weight": (H, 2 * H),
         **{f"aux_fusion.norms.{i}.weight": (H,) for i in range(5)},
-        **{
-            f"bridge.{x}.weight": (S, H)
-            for x in ("pfx_q", "gate_q", "pfx_k", "pfx_v", "adj_v", "gate_e")
-        },
+        **{f"bridge.pfx_{x}.weight": (S, H) for x in "qkv"},
     }
-    for i in range(4):
+    for i in range(2):
         sh.update(
             {
                 f"bridge.read_norms.{i}.weight": (H,),
                 f"bridge.read_gate.{i}.weight": (R, H),
                 f"bridge.read_down.{i}.weight": (R, H),
                 f"bridge.read_up.{i}.weight": (H, R),
-                f"bridge.cluster_routers.{i}.weight": (c.qsp_num_clusters, H),
                 f"bridge.emb_norms.{i}.weight": (H,),
                 f"bridge.state_norms.{i}.weight": (H,),
-                f"bridge.ctx_mods.{i}.weight": (S, H),
-                f"bridge.steer_e_projs.{i}.weight": (S, H),
                 f"bridge.write_projs.{i}.weight": (H, S),
-                f"bridge.steer_out_projs.{i}.weight": (H, 2 * S),
             }
         )
     for i in range(5):
@@ -127,7 +106,7 @@ def checkpoint(seed=0):
                 }
             )
         if c.gdn_modes[i] != "none":
-            g, k = f"{p}.gdn_reader", f"{p}.clsm_gate"
+            g = f"{p}.gdn_reader"
             sh.update(
                 {
                     f"{g}.q_proj.weight": (dk, H),
@@ -135,11 +114,7 @@ def checkpoint(seed=0):
                     f"{g}.conv_q_weight": (dk, 4),
                     f"{g}.norm.weight": (c.gdn_head_dim,),
                     f"{g}.out_proj.weight": (H, dv),
-                    f"{k}.base_scale": (H,),
-                    f"{k}.h_down.weight": (R, H),
-                    f"{k}.s_down.weight": (R, 2 * nh),
-                    f"{k}.s_down.bias": (R,),
-                    f"{k}.gate_up.weight": (H, R),
+                    f"{p}.clsm_gate.base_scale": (H,),
                 }
             )
         if c.gdn_modes[i] == "inblock_wy":
@@ -162,12 +137,6 @@ def checkpoint(seed=0):
         for k, s in sh.items()
     }
     w["bridge.core_ids"] = mx.random.permutation(V)[: c.qsp_core_k].astype(mx.int64)
-    w["bridge.cluster_token_ids"] = mx.random.randint(
-        0, V, (c.qsp_num_clusters, c.qsp_cluster_cap)
-    ).astype(mx.int32)
-    w["bridge.cluster_is_novel"] = (
-        mx.random.uniform(shape=(c.qsp_num_clusters, c.qsp_cluster_cap)) > 0.3
-    )
     mx.eval(w)
     return w
 

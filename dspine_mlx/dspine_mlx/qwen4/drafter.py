@@ -2,13 +2,13 @@
 
 A plain-MLX reading of Tencent's SGLang kernels for ``tencent/Qwen4-35B-A3B-DSpine2-b8``
 (``sglang_dspine/models/qwen4_dspine2.py`` and ``sglang_dspine/qwen4/*.py`` at Tencent/DSpine
-1cde622). One call drafts the 7 proposals of an 8-token block (anchor + 7):
+3408a47). One call drafts the 7 proposals of an 8-token block (anchor + 7):
 
   entry       target taps (final hidden + 5 mixer inputs) and the anchor embedding seed 7 rows
   5 layers    each: short conv -> attention over the target's own sparse-attention cache (plus the
-              block itself and a learned sink) -> [gated reads of target DeltaNet states] -> conv MLP
-  bridge      between layers: predicted next-token embeddings from a fixed 8,192-token shortlist plus
-              two vocab clusters, an 8-head causal spine, and a steer for the next layer's queries
+              block itself and a learned sink) -> [reads of target DeltaNet states] -> conv MLP
+  bridge      before the MLP of the last two layers: predicted next-token embeddings, a softmax over the
+              top 16 of a fixed 8,192-token shortlist, mixed into the block by an 8-head causal spine
   tail        pass-1 top-K from the target LM head, then a 7-step causal walk that rescores the
               candidates one position at a time
 
@@ -35,6 +35,33 @@ F32 = mx.float32
 # --------------------------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------------------------
+
+
+# The drafter design this module implements, as config.json describes it.
+_LAYOUT = {
+    "clsm_gate_mode": "static",
+    "qsp_inject_pos": "pre_mlp",
+    "qsp_minimal_spine": True,
+    "tail_use_self_attn": False,
+    "tail_use_lm_head_emb": False,
+    "use_per_layer_ctx_inject": True,
+}
+
+
+def _check_layout(d2: Dict[str, Any]) -> None:
+    """The first release of the checkpoint (17 Dec 2026) had another design under the same version."""
+    if "qsp_num_clusters" in d2 or "qsp_cluster_cap" in d2:
+        raise ValueError(
+            "this is the first DSpine2 release for Qwen4; its design is no longer supported, "
+            "download the current checkpoint"
+        )
+    bad = [
+        f"{k} is {d2[k]!r}, not {v!r}"
+        for k, v in _LAYOUT.items()
+        if d2.get(k) is not None and d2[k] != v
+    ]
+    if bad:
+        raise ValueError("unsupported DSpine2 design: " + "; ".join(bad))
 
 
 @dataclass
@@ -65,12 +92,10 @@ class DSpine2Config:
     gdn_head_dim: int = 128
     enable_qsp_bridge: bool = True
     qsp_core_k: int = 8192
-    qsp_num_clusters: int = 1024
-    qsp_cluster_cap: int = 256
-    qsp_top_clusters: int = 2
+    qsp_top_m: int = 16
+    qsp_hop_layers: Tuple[int, ...] = (3, 4)
     qsp_spine_dim: int = 512
     qsp_num_heads: int = 8
-    tail_num_heads: int = 16
     k_sel: int = 2048
     w_loc: int = 512
     pass1_topk_cand: int = 1024
@@ -108,6 +133,7 @@ class DSpine2Config:
             v = raw.get(key)
             return default if v is None else v
 
+        _check_layout(d2)
         nprop = int(g("num_proposals", 7))
         bs = int(g("block_size", nprop + 1))
         if bs != nprop + 1:
@@ -149,12 +175,10 @@ class DSpine2Config:
             ),
             enable_qsp_bridge=bool(g("enable_qsp_bridge", True)),
             qsp_core_k=int(g("qsp_core_k", 8192)),
-            qsp_num_clusters=int(g("qsp_num_clusters", 1024)),
-            qsp_cluster_cap=int(g("qsp_cluster_cap", 256)),
-            qsp_top_clusters=int(g("qsp_top_clusters", 2)),
+            qsp_top_m=int(g("qsp_top_m", 16)),
+            qsp_hop_layers=tuple(int(x) for x in g("qsp_hop_layers", [3, 4])),
             qsp_spine_dim=int(g("qsp_spine_dim", 512)),
             qsp_num_heads=int(g("qsp_num_heads", 8)),
-            tail_num_heads=int(g("tail_num_heads", 16)),
             k_sel=int(g("k_sel", 2048)),
             w_loc=int(g("w_loc", 512)),
             pass1_topk_cand=int(g("pass1_topk_cand", 1024)),
@@ -217,12 +241,6 @@ class RowTable:
         if _mk.supported(self.q, x.shape[-1]):
             return _mk.gather_dot(self.q, ids, x)
         return (self.rows(ids).astype(F32) @ x.astype(F32)[..., None])[..., 0]
-
-    def mix(self, ids: mx.array, p: mx.array, hidden: int) -> mx.array:
-        """ids, p [S, K] -> [S, H] fp32 weighted sum of the selected rows."""
-        if _mk.supported(self.q, hidden):
-            return _mk.gather_mix(self.q, ids, p, hidden)
-        return mx.einsum("sk,skh->sh", p.astype(F32), self.rows(ids).astype(F32))
 
     def matmul_t(self, x: mx.array) -> mx.array:
         """x [..., H] -> x @ W^T [..., V] (bf16)."""
@@ -374,18 +392,11 @@ class DSpine2Drafter:
                 weights[k[len("model.") :] if k.startswith("model.") else k] = v
         d = cls(cfg, weights, embed, lm_head)
         if strict and d.unused:
-            known_unused = {
-                "bridge.centroids_unit",
-                "bridge.centroids_raw",
-                "bridge.cluster_valid_mask",
-            }
-            extra = sorted(set(d.unused) - known_unused)
-            if extra:
-                import warnings
+            import warnings
 
-                warnings.warn(
-                    f"DSpine2: {len(extra)} checkpoint tensors not used: {extra[:12]}"
-                )
+            warnings.warn(
+                f"DSpine2: {len(d.unused)} checkpoint tensors not used: {d.unused[:12]}"
+            )
         return d
 
     def _pack(self, sd: Dict[str, mx.array]) -> None:
@@ -461,7 +472,7 @@ class DSpine2Drafter:
             mode = cfg.gdn_modes[li]
             glid = cfg.gdn_layer_map[li]
             if glid is not None and mode in ("readonly", "inblock_wy"):
-                gp, cp = f"{p}.gdn_reader", f"{p}.clsm_gate"
+                gp = f"{p}.gdn_reader"
                 g: Dict[str, Any] = dict(
                     mode=mode,
                     target_lid=int(glid),
@@ -469,12 +480,10 @@ class DSpine2Drafter:
                     wz=W(f"{gp}.in_proj_z.weight"),
                     conv_q=W(f"{gp}.conv_q_weight", F32),  # [Hk*Dk, 4]
                     norm_w=W(f"{gp}.norm.weight", F32),
-                    out_proj=W(f"{gp}.out_proj.weight"),
-                    base_scale=W(f"{cp}.base_scale", F32),
-                    h_down=W(f"{cp}.h_down.weight"),
-                    s_down_w=W(f"{cp}.s_down.weight", F32),
-                    s_down_b=W(f"{cp}.s_down.bias", F32),
-                    gate_up=W(f"{cp}.gate_up.weight"),
+                    out_proj=(  # the static gate scales the output rows
+                        W(f"{gp}.out_proj.weight", F32)
+                        * W(f"{p}.clsm_gate.base_scale", F32)[:, None]
+                    ).astype(BF16),
                 )
                 if mode == "inblock_wy":
                     g.update(
@@ -491,28 +500,18 @@ class DSpine2Drafter:
 
         # QSP bridge
         self.core_ids = W("bridge.core_ids", mx.int32)
-        # The checkpoint pads short clusters with -1. Clamp to a valid row once, as the reference
-        # gather kernel does, so no gather reads out of bounds; padded slots stay masked by
-        # cluster_is_novel.
-        self.cluster_token_ids = mx.clip(
-            W("bridge.cluster_token_ids", mx.int32), 0, cfg.vocab_size - 1
-        )
-        self.cluster_is_novel = W("bridge.cluster_is_novel", mx.bool_)
         self.emb_core = self.embed.rows(self.core_ids)  # [Kc, H]
         self.lm_core = self.lm_head.rows(self.core_ids)  # [Kc, H]
         self.qsp_alibi = _alibi(cfg.qsp_num_heads, cfg.num_proposals)
-        self.tail_alibi = _alibi(cfg.tail_num_heads, cfg.num_proposals)
         raw_inv_temp = W("bridge.raw_inv_temp", F32)
         write_scales = W("bridge.write_scales", F32)
-        steer_scales = W("bridge.steer_scales", F32)
         read_res_scales = W("bridge.read_res_scales", F32)
-        gate_biases = W("bridge.gate_biases", F32)
-        rec_biases = W("bridge.rec_gate_biases", F32)
-        pfx_q, gate_q = W("bridge.pfx_q.weight"), W("bridge.gate_q.weight")
-        pfx_k, pfx_v = W("bridge.pfx_k.weight"), W("bridge.pfx_v.weight")
-        adj_v, gate_e = W("bridge.adj_v.weight"), W("bridge.gate_e.weight")
+        self.spine_q = W("bridge.pfx_q.weight")
+        self.spine_kv = mx.concatenate(
+            [W("bridge.pfx_k.weight"), W("bridge.pfx_v.weight")], axis=0
+        )
         self.hops: List[Dict[str, Any]] = []
-        for hop in range(cfg.num_hidden_layers - 1):
+        for hop in range(len(cfg.qsp_hop_layers) if cfg.enable_qsp_bridge else 0):
             self.hops.append(
                 dict(
                     read_norm=W(f"bridge.read_norms.{hop}.weight"),
@@ -526,55 +525,20 @@ class DSpine2Drafter:
                     read_up=(
                         W(f"bridge.read_up.{hop}.weight", F32) * read_res_scales[hop]
                     ).astype(BF16),
-                    router=W(f"bridge.cluster_routers.{hop}.weight"),
                     beta=float((0.5 + 11.5 * mx.sigmoid(raw_inv_temp[hop])).item()),
                     emb_norm=W(f"bridge.emb_norms.{hop}.weight"),
                     state_norm=W(f"bridge.state_norms.{hop}.weight"),
-                    w_hn_all=mx.concatenate(
-                        [pfx_q, gate_q, W(f"bridge.ctx_mods.{hop}.weight")], axis=0
-                    ),
-                    w_en_all=mx.concatenate(
-                        [
-                            pfx_k,
-                            pfx_v,
-                            adj_v,
-                            gate_e,
-                            W(f"bridge.steer_e_projs.{hop}.weight"),
-                        ],
-                        axis=0,
-                    ),
-                    gate_bias=gate_biases[hop],
-                    rec_bias=rec_biases[max(0, hop - 1)],
                     write_proj=W(f"bridge.write_projs.{hop}.weight"),
                     write_scale=float(write_scales[hop].item()),
-                    steer_out=(
-                        W(f"bridge.steer_out_projs.{hop}.weight", F32)
-                        * steer_scales[hop]
-                    ).astype(BF16),
                 )
             )
-        self.innov_norm = W("bridge.innov_norm.weight")
-        self.spine_norm = W("bridge.spine_norm.weight")
-        self.innov_down = W("bridge.innov_down.weight")
-        self.innov_up = W("bridge.innov_up.weight")
         self.tail_hn = W("tail_corrector.h_norm.weight")
         self.tail_en = W("tail_corrector.embed_norm.weight")
-        self.tail_ln = W("tail_corrector.lm_norm.weight")
         self.tail_gu = mx.concatenate(
             [W("tail_corrector.gate_proj.weight"), W("tail_corrector.up_proj.weight")],
             axis=0,
         )
         self.tail_down = W("tail_corrector.down_proj.weight")
-        self.tail_pfx_norm = W("tail_corrector.pfx_norm.weight")
-        self.tail_qkv = mx.concatenate(
-            [
-                W("tail_corrector.pfx_q.weight"),
-                W("tail_corrector.pfx_k.weight"),
-                W("tail_corrector.pfx_v.weight"),
-            ],
-            axis=0,
-        )
-        self.tail_pfx_o = W("tail_corrector.pfx_o.weight")
         self.unused = sorted(set(sd) - used)
         mx.eval(
             {
@@ -593,7 +557,6 @@ class DSpine2Drafter:
             "emb_core",
             "si_up",
             "si_embed",
-            "router",
             "attn_base",
             "mlp_base",
         }
@@ -675,20 +638,15 @@ class DSpine2Drafter:
             rest = (rest * sc[None, :, 2 * half :]).astype(BF16)
         return mx.concatenate([r1, r2, rest], axis=-1)
 
-    def _qsa_reader(self, lp, hn_conv, q_steer, inp: DraftInputs, li: int, cos, sin):
+    def _qsa_reader(self, lp, hn_conv, inp: DraftInputs, li: int, cos, sin):
         cfg = self.cfg
         B = hn_conv.shape[0]
         nq, nkv, hd = cfg.qsa_num_heads, cfg.qsa_num_kv_heads, cfg.qsa_head_dim
         eps = cfg.rms_norm_eps
-        if q_steer is None:
-            hq = hkv = hn_conv
-        else:
-            hq = (hn_conv + q_steer).astype(BF16)
-            hkv = (hn_conv + 0.5 * q_steer).astype(BF16)
-        qg = _lin(hq, lp["wq"]).reshape(B, nq, 2 * hd)
+        qg = _lin(hn_conv, lp["wq"]).reshape(B, nq, 2 * hd)
         q_raw, gate = qg[..., :hd], qg[..., hd:]
-        k_raw = _lin(hkv, lp["wk"]).reshape(B, nkv, hd)
-        v_blk = _lin(hkv, lp["wv"]).reshape(B, nkv, hd)
+        k_raw = _lin(hn_conv, lp["wk"]).reshape(B, nkv, hd)
+        v_blk = _lin(hn_conv, lp["wv"]).reshape(B, nkv, hd)
         q = self._qk_prep(
             q_raw, lp["q_norm_1p"], lp["q_scale_1p"], cos, sin, eps
         )  # [B, nq, hd]
@@ -733,11 +691,7 @@ class DSpine2Drafter:
             o = o + mx.exp(lse_pre - lse_all)[..., None] * o_pre
         o = o.transpose(2, 0, 1, 3).reshape(B, nq, hd)  # [B, nq, hd]
         ao_heads = (o * mx.sigmoid(gate.astype(F32))).astype(BF16).reshape(B, nq * hd)
-        p_sink = mx.sigmoid(sink - lse_kv).transpose(2, 0, 1).reshape(B, nq)
-        tanh_lse = mx.tanh(0.1 * lse_kv).transpose(2, 0, 1).reshape(B, nq)
-        stats = mx.concatenate([p_sink, tanh_lse], axis=-1)  # [B, 2nq] fp32
-        ao = _lin(ao_heads, lp["wo"])
-        return ao, stats
+        return _lin(ao_heads, lp["wo"])
 
     def _gdn_conv(self, cur, bnd, bnd_valid, w):
         """Causal 4-tap conv over [bnd (3 rows), cur rows]; cur [B, C], bnd [3, C], w [C, 4] fp32."""
@@ -753,7 +707,7 @@ class DSpine2Drafter:
         )
         return out
 
-    def _gdn_reader(self, g, hn_conv, q_steer, inp: DraftInputs):
+    def _gdn_reader(self, g, hn_conv, inp: DraftInputs):
         cfg = self.cfg
         B = hn_conv.shape[0]
         Hk, Hv, D = cfg.gdn_k_heads, cfg.gdn_v_heads, cfg.gdn_head_dim
@@ -761,8 +715,7 @@ class DSpine2Drafter:
         kdim, vdim = Hk * D, Hv * D
         tl = g["target_lid"]
         bx = inp.gdn_bnd_x[tl]
-        hq = hn_conv if q_steer is None else (hn_conv + q_steer).astype(BF16)
-        q_d = _lin(hq, g["wq"])  # [B, kdim]
+        q_d = _lin(hn_conv, g["wq"])  # [B, kdim]
         z = _lin(hn_conv, g["wz"])  # [B, vdim]
         scale = D**-0.5
         S = inp.gdn_state.get(tl)
@@ -833,65 +786,37 @@ class DSpine2Drafter:
         og = (o * inv_o * g["norm_w"] * mx.sigmoid(zf)).astype(BF16).reshape(B, vdim)
         return _lin(og, g["out_proj"])
 
-    def _bridge_hop(self, hv, h, raw_e, u_prev):
-        """Returns e_in [B, H], u [B, 512] fp32, u_mod, steer_in."""
+    def _bridge_hop(self, hv, h, raw_e):
+        """Write the predicted next tokens into the block: [B, H] -> [B, H]."""
         cfg = self.cfg
         B = h.shape[0]
-        S = B - 1
         eps = cfg.rms_norm_eps
-        hq = _rms(h[:S], hv["read_norm"], eps)
+        # each row predicts the token of the next one, from the top 16 of the shortlist
+        hq = _rms(h[: B - 1], hv["read_norm"], eps)
         gd = _lin(hq, hv["w_read_gd"])
-        v_act = _swiglu(gd, gd.shape[-1] // 2)
-        h_q = (hq + _lin(v_act, hv["read_up"])).astype(BF16)
-        logits_core = (h_q @ self.lm_core.T).astype(BF16).astype(F32)  # [S, Kc]
-        c_logits = (h_q @ hv["router"].T).astype(BF16).astype(F32)
-        kt = cfg.qsp_top_clusters
-        top_c = mx.argpartition(-c_logits, kth=kt - 1, axis=-1)[:, :kt]
-        dyn_ids = self.cluster_token_ids[top_c].reshape(S, -1)
-        dyn_nov = self.cluster_is_novel[top_c].reshape(S, -1)
-        logits_dyn = self.lm_head.dot(dyn_ids, h_q)  # [S, Kd]
-        logits_dyn = mx.where(dyn_nov, logits_dyn, -1.0e9)
-        beta = hv["beta"]
-        allv = mx.concatenate([logits_core, logits_dyn], axis=-1) * beta
-        p = mx.softmax(allv, axis=-1)
-        kc = logits_core.shape[-1]
-        p_core = p[:, :kc].astype(BF16)
-        p_dyn = p[:, kc:].astype(BF16)
-        e_pred = (p_core @ self.emb_core).astype(BF16).astype(F32)
-        e_pred = (e_pred + self.embed.mix(dyn_ids, p_dyn, h.shape[-1])).astype(BF16)
+        h_q = (hq + _lin(_swiglu(gd, gd.shape[-1] // 2), hv["read_up"])).astype(BF16)
+        logits = (h_q @ self.lm_core.T).astype(BF16).astype(F32)  # [B - 1, Kc]
+        m = cfg.qsp_top_m
+        ids = mx.argpartition(-logits, kth=m - 1, axis=-1)[:, :m]
+        p = mx.softmax(mx.take_along_axis(logits, ids, axis=-1) * hv["beta"], axis=-1)
+        p = p.astype(BF16).astype(F32)
+        e_pred = (p[:, None] @ self.emb_core[ids].astype(F32))[:, 0].astype(BF16)
         e_in = mx.concatenate([raw_e[None], e_pred], axis=0)  # [B, H]
-        en_all = _lin(_rms(e_in, hv["emb_norm"], eps), hv["w_en_all"]).astype(
-            F32
-        )  # [B, 2560]
-        hn_all = _lin(_rms(h, hv["state_norm"], eps), hv["w_hn_all"]).astype(
-            F32
-        )  # [B, 1536]
-        sd = cfg.qsp_spine_dim
-        nh = cfg.qsp_num_heads
+        # causal 8-head spine: block states ask, the known anchor and predicted tokens answer
+        sd, nh = cfg.qsp_spine_dim, cfg.qsp_num_heads
         hd = sd // nh
-        q_p, gq_p, cx = (
-            hn_all[:, :sd],
-            hn_all[:, sd : 2 * sd],
-            hn_all[:, 2 * sd : 3 * sd],
+        q = _lin(_rms(h, hv["state_norm"], eps), self.spine_q).astype(F32)
+        kv = _lin(_rms(e_in, hv["emb_norm"], eps), self.spine_kv).astype(F32)
+        qh, kh, vh = (
+            x.reshape(B, nh, hd).transpose(1, 0, 2) for x in (q, kv[:, :sd], kv[:, sd:])
         )
-        k_p, v_p = en_all[:, :sd], en_all[:, sd : 2 * sd]
-        adj, ge, e_lat = (
-            en_all[:, 2 * sd : 3 * sd],
-            en_all[:, 3 * sd : 4 * sd],
-            en_all[:, 4 * sd : 5 * sd],
-        )
-        qh = q_p.reshape(B, nh, hd).transpose(1, 0, 2)
-        kh = k_p.reshape(B, nh, hd).transpose(1, 0, 2)
-        vh = v_p.reshape(B, nh, hd).transpose(1, 0, 2)
         sc = (qh @ kh.transpose(0, 2, 1)) * (hd**-0.5) + self.qsp_alibi
         sc = mx.where(_causal_mask(B)[None], sc, -mx.inf)
-        agg = (mx.softmax(sc, axis=-1) @ vh).transpose(1, 0, 2).reshape(B, sd)
-        gate = mx.sigmoid(gq_p + ge + hv["gate_bias"])
-        msg = gate * (agg + adj)
-        u = msg if u_prev is None else mx.sigmoid(hv["rec_bias"]) * u_prev + msg
-        u_mod = (u * (1.0 + mx.tanh(cx))).astype(BF16)
-        steer_in = mx.concatenate([e_lat.astype(BF16), u.astype(BF16)], axis=-1)
-        return e_in, u, u_mod, steer_in
+        u = (mx.softmax(sc, axis=-1) @ vh).transpose(1, 0, 2).reshape(B, sd)
+        delta = _lin(u.astype(BF16), hv["write_proj"]).astype(F32)
+        hf = h.astype(F32)
+        rms = mx.sqrt(mx.maximum(mx.mean(hf * hf, axis=-1, keepdims=True), 1e-30))
+        return (hf + rms * hv["write_scale"] * delta).astype(BF16)
 
     # ---------------- forward ----------------
     def draft(
@@ -1070,14 +995,10 @@ class DSpine2Drafter:
         ctx_delta = [
             _lin(ctx5[l], self.w_ctx_inject[l]) for l in range(cfg.num_hidden_layers)
         ]
-        if valid:
-            h0 = (raw_e + mtp_delta).astype(BF16)
-            hs = (
-                anc_rms * (self.si_embed.astype(F32) + tail_delta.astype(F32))
-            ).astype(BF16)
-        else:
-            h0 = raw_e
-            hs = (anc_rms * self.si_embed.astype(F32)).astype(BF16)
+        h0 = (raw_e + mtp_delta).astype(BF16) if valid else raw_e
+        hs = (anc_rms * (self.si_embed.astype(F32) + tail_delta.astype(F32))).astype(
+            BF16
+        )
         h = mx.concatenate([h0[None], hs], axis=0)
         if valid:
             h = (h + ctx_delta[0][None]).astype(BF16)
@@ -1097,24 +1018,19 @@ class DSpine2Drafter:
             )
 
         cos, sin = self._rope_cs(inp.anc_pos, B)
-        q_steer = None
-        u_spine = None
-        e_in_last = None
+        hop_of = {l: i for i, l in enumerate(cfg.qsp_hop_layers[: len(self.hops)])}
         for li, lp in enumerate(self.layers):
             if trace is not None:
                 trace[f"h_in{li}"], trace[f"hn_in{li}"] = h, hn
-                if q_steer is not None:
-                    trace[f"qs{li}"] = q_steer
             res_attn = h
             ak = _lin(hn, lp["attn_proj"])
             hn_conv = self._conv_prep(hn, ak, lp["attn_base"])
-            ao, stats = self._qsa_reader(lp, hn_conv, q_steer, inp, li, cos, sin)
+            ao = self._qsa_reader(lp, hn_conv, inp, li, cos, sin)
             if trace is not None:
                 trace.update(
                     {
                         f"hnc_a{li}": hn_conv,
                         f"ak{li}": ak,
-                        f"stats{li}": stats,
                         f"ao_raw{li}": ao,
                     }
                 )
@@ -1124,21 +1040,12 @@ class DSpine2Drafter:
                 + _lin(_silu_f32(_lin(ao, lp["oad_down"])).astype(BF16), lp["oad_up"])
             ).astype(BF16)
             if g is not None:
-                go = self._gdn_reader(g, hn_conv, q_steer, inp)
-                s_lat = stats @ g["s_down_w"].T + g["s_down_b"]
-                lat = _silu_f32(_lin(hn_conv, g["h_down"]).astype(F32) + s_lat).astype(
-                    BF16
-                )
-                dyn = _lin(lat, g["gate_up"]).astype(F32)
-                ao = (
-                    ao
-                    + (go.astype(F32) * (g["base_scale"] + 0.5 * mx.tanh(dyn))).astype(
-                        BF16
-                    )
-                ).astype(BF16)
+                ao = (ao + self._gdn_reader(g, hn_conv, inp)).astype(BF16)
             if trace is not None:
                 trace[f"ao_fin{li}"] = ao
             h = self._conv_finish(ao, ak, lp["attn_base"], res_attn)
+            if li in hop_of:
+                h = self._bridge_hop(self.hops[hop_of[li]], h, raw_e)
             hn = _rms(h, lp["post_norm"], eps)
             if trace is not None:
                 trace[f"h_mid{li}"], trace[f"hn_mid{li}"] = h, hn
@@ -1152,26 +1059,12 @@ class DSpine2Drafter:
             h = self._conv_finish(mo, mk, lp["mlp_base"], res_mlp)
             if trace is not None:
                 trace[f"mo{li}"], trace[f"h_mlp{li}"] = mo, h
-            last = li == cfg.num_hidden_layers - 1
-            if last:
+            if li == cfg.num_hidden_layers - 1:
                 hn = _rms(h, self.final_norm, eps)
-            elif not cfg.enable_qsp_bridge:
-                h = (h + ctx_delta[li + 1][None]).astype(BF16)
-                hn = _rms(h, self.layers[li + 1]["in_norm"], eps)
             else:
-                hv = self.hops[li]
-                e_in, u, u_mod, steer_in = self._bridge_hop(hv, h, raw_e, u_spine)
-                u_spine, e_in_last = u, e_in
-                wproj = _lin(u_mod, hv["write_proj"]).astype(F32)
-                hf = h.astype(F32)
-                rmsv = mx.sqrt(
-                    mx.maximum(mx.mean(hf * hf, axis=-1, keepdims=True), 1e-30)
-                )
-                h = (hf + rmsv * hv["write_scale"] * wproj).astype(BF16)
                 if valid:
                     h = (h + ctx_delta[li + 1][None]).astype(BF16)
                 hn = _rms(h, self.layers[li + 1]["in_norm"], eps)
-                q_steer = _lin(steer_in, hv["steer_out"])
 
         h_raw = hn  # [B, H]
         if trace is not None:
@@ -1189,69 +1082,21 @@ class DSpine2Drafter:
 
         # 4. causal tail walk
         stoch = temperature > 1e-5
-        nh = cfg.tail_num_heads
-        hdt = H // nh
-        ks: List[mx.array] = []
-        vs: List[mx.array] = []
         toks: List[mx.array] = []
         probs_rows: List[mx.array] = []
         conf: List[mx.array] = []
         cur = anc
-        use_innov = u_spine is not None and e_in_last is not None
+        h_tail = _rms(h_raw, self.tail_hn, eps)
         keys = None
         if stoch:
             key = key if key is not None else mx.random.key(0)
             keys = mx.random.split(key, B)
         for s in range(B):
-            cur_arr = cur.reshape(1)
-            e_cur = self.embed.rows(cur_arr)[0]
-            w_cur = self.lm_head.rows(cur_arr)[0]
-            if use_innov:
-                diff = (e_cur.astype(F32) - e_in_last[s].astype(F32)).astype(BF16)
-                innov_in = mx.concatenate(
-                    [
-                        _rms(diff, self.innov_norm, eps),
-                        _rms(u_spine[s].astype(BF16), self.spine_norm, eps),
-                    ]
-                )
-                in_lat = _silu_f32(_lin(innov_in, self.innov_down)).astype(BF16)
-                m = (h_raw[s] + _lin(in_lat, self.innov_up)).astype(BF16)
-            else:
-                m = h_raw[s]
-            cat = mx.concatenate(
-                [
-                    _rms(m, self.tail_hn, eps),
-                    _rms(e_cur, self.tail_en, eps),
-                    _rms(w_cur, self.tail_ln, eps),
-                ]
-            )
+            e_cur = self.embed.rows(cur.reshape(1))[0]
+            cat = mx.concatenate([h_tail[s], _rms(e_cur, self.tail_en, eps)])
             gu = _lin(cat, self.tail_gu)
             sw = _lin(_swiglu(gu, gu.shape[-1] // 2), self.tail_down)
-            m2 = (m + sw).astype(BF16)
-            mn = _rms(m2, self.tail_pfx_norm, eps)
-            qkv = _lin(mn, self.tail_qkv).astype(F32)
-            q, k, v = (
-                qkv[:H].reshape(nh, hdt),
-                qkv[H : 2 * H].reshape(nh, hdt),
-                qkv[2 * H :].reshape(nh, hdt),
-            )
-            ks.append(k)
-            vs.append(v)
-            if s == 0:
-                ao = v.astype(BF16).reshape(H)
-            else:
-                kk = mx.stack(ks, axis=1)  # [nh, s+1, hd]
-                vv = mx.stack(vs, axis=1)
-                sc = (
-                    mx.einsum("hd,hjd->hj", q, kk) * (hdt**-0.5)
-                    + self.tail_alibi[:, s, : s + 1]
-                )
-                ao = (
-                    mx.einsum("hj,hjd->hd", mx.softmax(sc, axis=-1), vv)
-                    .astype(BF16)
-                    .reshape(H)
-                )
-            x = (m2 + _lin(ao, self.tail_pfx_o)).astype(BF16)
+            x = (h_raw[s] + sw).astype(BF16)
             scores = self.lm_head.dot(cand[s][None], x[None])[0]  # [K]
             if trace is not None:
                 trace[f"scores{s}"] = scores.reshape(1, -1)
