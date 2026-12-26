@@ -195,3 +195,31 @@ size 16. Cells show decode-only tok/s (speedup over `mlx-lm` AR / accept length)
 | 4 | AR baseline (tok/s) | 47.18 | 48.47 | 50.01 | 48.55 |
 | 4 | DSpine (tok/s) | 104.47 | 95.16 | 94.50 | 98.04 |
 | 4 | **Speedup** | **2.21x** | **1.96x** | **1.89x** | **2.02x** |
+
+## Qwen4-35B-A3B with DSpine2
+
+[tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8)
+runs with any standard MLX build of Qwen4-35B-A3B on oMLX or `mlx-vlm`
+(`dspine_mlx/qwen4/`):
+
+```bash
+# fast engine: oMLX 0.8.7 (this wheel is for Python 3.12, macOS 15 or newer)
+pip install "omlx @ https://github.com/jundot/omlx/releases/download/v0.8.7/omlx-0.8.7-cp312-cp312-macosx_15_0_universal2.whl" -e dspine_mlx
+# or the mlx-vlm engine, in its own environment
+pip install -e "dspine_mlx[qwen4]"
+
+dspine2-generate --target mlx-community/Qwen4-35B-A3B-4bit \
+  --prompt "Write a merge sort in Python." --baseline
+```
+
+- The drafter reads the target's own attention cache (up to 2,048 rows per
+  layer, chosen by the target's sparse-attention indexer) and its
+  GatedDeltaNet states; no second cache is kept.
+- `--draft-bits 4` (default) quantizes the drafter's large projections while
+  loading; `0` keeps bf16.
+- `--baseline` also times plain greedy decoding and compares the tokens.
+- The engine is [oMLX](https://github.com/jundot/omlx) 0.8.7 when it is
+  installed, otherwise `mlx-vlm`; `--engine` picks one. oMLX pins its own
+  mlx-vlm build, so use a separate environment for it. The oMLX engine also
+  has `--min-conf` (check only confident drafts) and `--copy-rows` (propose
+  text repeated from the context).
