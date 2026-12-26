@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 import mlx.core as mx
 
 from .drafter import DraftOutput, DSpine2Drafter
-from .target import Qwen4Target
+
+if TYPE_CHECKING:  # needs mlx-vlm
+    from .target import Qwen4Target
 
 
 @dataclass
@@ -38,17 +40,17 @@ class GenStats:
 def _target_probs(
     logits: mx.array, temperature: float, top_k: int, top_p: float, min_p: float
 ) -> mx.array:
-    lf = logits.astype(mx.float32) / max(temperature, 1e-6)
-    p = mx.softmax(lf, axis=-1)
-    if top_k and top_k > 0 and top_k < p.shape[-1]:
-        kth = mx.sort(p, axis=-1)[..., -top_k][..., None]
-        p = mx.where(p >= kth, p, 0.0)
-    if 0.0 < top_p < 1.0:
-        sp = mx.sort(p, axis=-1)[..., ::-1]
-        cs = mx.cumsum(sp, axis=-1)
-        keep_n = mx.sum((cs - sp) < top_p, axis=-1, keepdims=True)
-        thr = mx.take_along_axis(sp, mx.maximum(keep_n - 1, 0), axis=-1)
-        p = mx.where(p >= thr, p, 0.0)
+    """Softmax with top-k / top-p / min-p. Tokens are ranked by probability, equal ones by id."""
+    p = mx.softmax(logits.astype(mx.float32) / max(temperature, 1e-6), axis=-1)
+    V = p.shape[-1]
+    by_k, by_p = 0 < top_k < V, 0.0 < top_p < 1.0
+    if by_k or by_p:
+        order = mx.argsort(-p, axis=-1)
+        sp = mx.take_along_axis(p, order, axis=-1)
+        keep = mx.arange(V) < (top_k if by_k else V)
+        if by_p:
+            keep = keep & (mx.cumsum(sp, axis=-1) - sp < top_p)
+        p = mx.put_along_axis(mx.zeros_like(p), order, mx.where(keep, sp, 0.0), axis=-1)
     if min_p > 0.0:
         p = mx.where(p >= min_p * mx.max(p, axis=-1, keepdims=True), p, 0.0)
     return p / mx.sum(p, axis=-1, keepdims=True)

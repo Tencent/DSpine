@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import mlx.core as mx
 import pytest
 from tiny_qwen4 import FakeDrafter, FakeTarget
@@ -49,3 +52,28 @@ def test_sampling_keeps_the_target_distribution():
     joint = p0[:, None] * mx.softmax(t.table[mx.arange(t.V) + t.V * 3], axis=-1)
     tv = 0.5 * mx.abs(hits.sum(0) / n - joint.sum(0)).sum().item()
     assert tv < 0.07
+
+
+def test_top_k_and_top_p_keep_no_extra_tied_tokens():
+    p = [0.1, 0.2, 0.2, 0.05, 0.2, 0.05, 0.1, 0.1]
+    lg = mx.log(mx.array([p, p[::-1]]))
+
+    def kept(x, k=0, top_p=1.0):
+        out = g._target_probs(x, 1.0, k, top_p, 0.0)
+        assert mx.allclose(out.sum(-1), mx.ones(out.shape[:-1])).item()
+        return [
+            [i for i, v in enumerate(r) if v > 0] for r in mx.atleast_2d(out).tolist()
+        ]
+
+    # three tokens share the top probability: the lower ids stay
+    assert kept(lg, k=2) == [[1, 2], [3, 5]]
+    assert kept(lg, k=4) == [[0, 1, 2, 4], [0, 3, 5, 6]]
+    assert kept(lg[0], k=2) == [[1, 2]]
+    assert kept(lg, top_p=0.3) == [[1, 2], [3, 5]]
+    assert kept(lg, k=1, top_p=0.3) == [[1], [3]]
+    assert kept(mx.zeros((1, 5000)), k=20) == [list(range(20))]
+
+
+def test_runs_without_mlx_vlm():
+    code = "import sys; sys.modules['mlx_vlm'] = None; import dspine_mlx.qwen4.generate"
+    subprocess.run([sys.executable, "-c", code], check=True)
