@@ -30,6 +30,47 @@ def test_greedy_equals_plain(fn, kw, wrong):
     assert st.emitted == 59 and 1 <= st.tokens_per_round <= 8
 
 
+@pytest.mark.parametrize("fn", [g.dspine2_generate, g.dspine2_generate_fast])
+@pytest.mark.parametrize(
+    "limit,stop", [(1, None), (2, None), (10, None), (12, 0), (12, 2)]
+)
+def test_stream_matches_output_at_budget_and_eos(fn, limit, stop):
+    target = FakeTarget()
+    ref = g.plain_generate(target, PROMPT, limit)
+    eos = [] if stop is None else [ref[stop]]
+    stats = g.GenStats()
+    streamed = []
+
+    def emit(chunk):
+        streamed.extend(chunk)
+        # Only the last emitted token remains to be fed as the next anchor.
+        assert target.n == len(PROMPT) + len(streamed) - 1
+        chunk.clear()
+
+    out = fn(
+        target,
+        FakeDrafter(target, lambda _: False),
+        PROMPT,
+        limit,
+        eos=eos,
+        stats=stats,
+        on_tokens=emit,
+    )
+    assert streamed == out == (ref[: ref.index(eos[0]) + 1] if eos else ref)
+    assert stats.accepted == sum(stats.accept_hist)
+    assert stats.accepted + stats.rounds == stats.emitted == len(out) - 1
+
+
+def test_zero_budget_does_not_stream_the_prefill_token():
+    t = FakeTarget()
+    chunks = []
+    for fn in (g.dspine2_generate, g.dspine2_generate_fast):
+        assert fn(t, FakeDrafter(t), PROMPT, 0, on_tokens=chunks.extend) == []
+    assert chunks == []
+    assert g.plain_generate(t, PROMPT, 0) == []
+    assert g.plain_generate_fast(t, PROMPT, 0) == []
+
+
 def test_stops_at_eos():
     t = FakeTarget()
     ref = g.plain_generate(t, PROMPT, 60)

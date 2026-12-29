@@ -218,6 +218,14 @@ dspine2-generate --target mlx-community/Qwen4-35B-A3B-4bit \
 - `--draft-bits 4` (default) quantizes the drafter's large projections while
   loading; `0` keeps bf16.
 - `--baseline` also times plain greedy decoding and compares the tokens.
+- Add `--stream` to print the answer as the target verifies it on either engine.
+  For example, append `--stream > answer.txt` to save the text as it arrives.
+  The CLI leaves EOS out of the text and sends load messages, timing and any
+  `--baseline` comparison to stderr. Decode time includes writes during checks.
+- In Python, both `dspine2_generate` and `dspine2_generate_fast` accept
+  `on_tokens=callback`. The callback receives a list containing the first token,
+  then a list for each check. The lists include EOS and concatenate to exactly
+  the returned token IDs.
 - The engine is [oMLX](https://github.com/jundot/omlx) 0.8.7 when it is
   installed, otherwise `mlx-vlm`; `--engine` picks one. oMLX pins its own
   mlx-vlm build, so use a separate environment for it. The oMLX engine also
