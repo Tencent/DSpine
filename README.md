@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="asset/dspine2.pdf"><img src="https://img.shields.io/badge/%F0%9F%93%84%20Technical%20Report-DSpine2-b31b1b.svg" alt="DSpine2 Technical Report"></a>
+  <a href="https://arxiv.org/pdf/2612.42290"><img src="https://img.shields.io/badge/%F0%9F%93%84%20Technical%20Report-DSpine2-b31b1b.svg" alt="DSpine2 Technical Report"></a>
   <a href="https://arxiv.org/abs/2609.36173"><img src="https://img.shields.io/badge/arXiv-2609.36173-b31b1b.svg" alt="arXiv"></a>
   <a href="https://dspine-project.github.io"><img src="https://img.shields.io/badge/Project-Page-blue" alt="Project Page"></a>
   <a href="https://huggingface.co/collections/tencent/dspine"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Collection-yellow" alt="Hugging Face Collection"></a>
