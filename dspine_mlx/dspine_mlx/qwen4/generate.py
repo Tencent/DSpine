@@ -69,6 +69,8 @@ def plain_generate(
     key: Optional[mx.array] = None,
     stats: Optional[GenStats] = None,
 ) -> List[int]:
+    if max_new <= 0:
+        return []
     stats = stats if stats is not None else GenStats()
     cache = target.make_cache()
     t0 = time.perf_counter()
@@ -96,6 +98,15 @@ def plain_generate(
     return out
 
 
+def _emitted_prefix(tokens: List[int], room: int, eos: set[int]) -> List[int]:
+    """Limit the round before committing its cache rows and counting accepted drafts."""
+    tokens = tokens[:room]
+    for i, token in enumerate(tokens):
+        if token in eos:
+            return tokens[: i + 1]
+    return tokens
+
+
 def dspine2_generate(
     target: Qwen4Target,
     drafter: DSpine2Drafter,
@@ -112,7 +123,12 @@ def dspine2_generate(
     on_tokens: Optional[Callable[[List[int]], None]] = None,
 ) -> List[int]:
     """Lossless speculative decoding: greedy prefix match, or standard rejection sampling against
-    the drafter's own candidate distribution when temperature > 0."""
+    the drafter's own candidate distribution when temperature > 0.
+
+    ``on_tokens`` receives the first token after prefill and then each verified output
+    chunk, including EOS. Concatenating the chunks gives the returned list."""
+    if max_new <= 0:
+        return []
     stats = stats if stats is not None else GenStats()
     eos = set(int(e) for e in eos)
     cache = target.make_cache()
@@ -130,7 +146,7 @@ def dspine2_generate(
         )
     stats.prefill_s = time.perf_counter() - t0
     out = [anchor]
-    if on_tokens:
+    if on_tokens is not None:
         on_tokens([anchor])
     t1 = time.perf_counter()
     B = drafter.cfg.num_proposals
@@ -192,23 +208,16 @@ def dspine2_generate(
                     ).item()
                 )
             new = d.tokens[:k] + [bonus]
-        # stop at eos inside the accepted run
-        for i, t in enumerate(new):
-            if t in eos:
-                new = new[: i + 1]
-                break
+        new = _emitted_prefix(new, max_new - len(out), eos)
         target.commit(txn, len(new) - 1)
         stats.rounds += 1
         stats.drafted += B
         stats.accepted += len(new) - 1
         stats.accept_hist.append(len(new) - 1)
-        room = max_new - len(out)
-        out.extend(new[:room])
-        if on_tokens:
-            on_tokens(new[:room])
+        out.extend(new)
+        if on_tokens is not None:
+            on_tokens(new.copy())
         anchor = new[-1]
-        if len(new) > room:
-            break
     mx.eval(cache[0].state if hasattr(cache[0], "state") else [])
     stats.decode_s = time.perf_counter() - t1
     stats.emitted = len(out) - 1
@@ -224,6 +233,8 @@ def plain_generate_fast(
     stats: Optional[GenStats] = None,
 ) -> List[int]:
     """Greedy one-token decoding with the next step queued while the GPU finishes the current one."""
+    if max_new <= 0:
+        return []
     stats = stats if stats is not None else GenStats()
     cache = target.make_cache()
     t0 = time.perf_counter()
@@ -262,9 +273,11 @@ def dspine2_generate_fast(
     bucket: int = 256,
     min_conf: float = 0.0,
     copy_rows: int = 0,
+    on_tokens: Optional[Callable[[List[int]], None]] = None,
 ) -> List[int]:
     """Same method as :func:`dspine2_generate` with one CPU/GPU round trip per round: the check is
     queued behind the unfinished draft, and tokens are read once, after the check.
+    ``on_tokens`` follows the same callback contract as the regular path.
 
     ``min_conf`` > 0 checks only the leading drafts whose running confidence (product of the drafter's
     top candidate probabilities) stays above it. Each position is kept or cut before its own token is
@@ -272,6 +285,8 @@ def dspine2_generate_fast(
 
     ``copy_rows`` > 0 proposes up to that many tokens copied from the context when the last 12 or more
     tokens already occurred earlier; the drafter is skipped for that round."""
+    if max_new <= 0:
+        return []
     stats = stats if stats is not None else GenStats()
     eos = set(int(e) for e in eos)
     cache = target.make_cache()
@@ -295,6 +310,8 @@ def dspine2_generate_fast(
         anchor = int(mx.argmax(logits).item())
     stats.prefill_s = time.perf_counter() - t0
     out = [anchor]
+    if on_tokens is not None:
+        on_tokens([anchor])
     B = drafter.cfg.num_proposals
     copier = None
     if copy_rows > 0:
@@ -380,10 +397,7 @@ def dspine2_generate_fast(
             while k < m and okl[k]:
                 k += 1
             new = dt[:k] + [bl[k]]
-        for i, t in enumerate(new):
-            if t in eos:
-                new = new[: i + 1]
-                break
+        new = _emitted_prefix(new, max_new - len(out), eos)
         target.commit(txn, len(new) - 1)
         if copied:
             copier.observe(len(new) - 1, m)
@@ -395,11 +409,10 @@ def dspine2_generate_fast(
         stats.drafted += m
         stats.accepted += len(new) - 1
         stats.accept_hist.append(len(new) - 1)
-        room = max_new - len(out)
-        out.extend(new[:room])
+        out.extend(new)
+        if on_tokens is not None:
+            on_tokens(new.copy())
         anchor = new[-1]
-        if len(new) > room:
-            break
     stats.decode_s = time.perf_counter() - t1
     stats.emitted = len(out) - 1
     return out

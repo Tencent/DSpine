@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import sys
+from contextlib import redirect_stdout, suppress
 
 
 def parser() -> argparse.ArgumentParser:
@@ -20,6 +22,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--drafter", default=DRAFTER)
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--thinking", action="store_true")
+    ap.add_argument(
+        "--stream",
+        action="store_true",
+        help="flush the answer as it is verified and send diagnostics to stderr",
+    )
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--top-k", type=int, default=0)
@@ -59,6 +66,16 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _write_stream(text: str) -> None:
+    try:
+        print(text, end="", flush=True)
+    except BrokenPipeError:
+        # Stop decoding when the reader exits. Avoid another flush at shutdown.
+        with suppress(BrokenPipeError):
+            sys.stdout.close()
+        raise SystemExit(1) from None
+
+
 def main() -> None:
     ap = parser()
     a = ap.parse_args()
@@ -80,7 +97,10 @@ def main() -> None:
         if a.prompt.startswith("@")
         else a.prompt
     )
-    p = load_pair(a.target, a.drafter, engine=a.engine, bits=a.draft_bits)
+    report = sys.stderr if a.stream else sys.stdout
+    # Optional oMLX patches can print diagnostics during loading.
+    with redirect_stdout(report):
+        p = load_pair(a.target, a.drafter, engine=a.engine, bits=a.draft_bits)
     from . import generate as g
 
     fast = a.engine == "omlx"
@@ -90,6 +110,22 @@ def main() -> None:
     ids = encode_chat(p.tokenizer, text, a.thinking)
     warm = encode_chat(p.tokenizer, "Hello!", a.thinking)
     draft(p.target, p.drafter, warm, 16, eos=p.eos, **extra)
+    if a.stream:
+        decoder = p.processor.detokenizer
+        decoder.reset()
+        written = 0
+
+        def emit(tokens):
+            nonlocal written
+            for token in tokens:
+                if token not in p.eos:
+                    decoder.add_token(token)
+            if text := decoder.last_segment:
+                _write_stream(text)
+                written += len(text)
+
+        extra["on_tokens"] = emit
+
     st = g.GenStats()
     out = draft(
         p.target,
@@ -105,10 +141,17 @@ def main() -> None:
         stats=st,
         **extra,
     )
-    print(p.tokenizer.decode([t for t in out if t not in p.eos]))
+    if a.stream:
+        decoder.finalize()
+        # The fallback decoder can withhold a segment ending in U+FFFD
+        # even after finalize(). Its full text includes that pending suffix.
+        _write_stream(decoder.text[written:] + "\n")
+    else:
+        print(p.tokenizer.decode([t for t in out if t not in p.eos]))
     print(
         f"\n[dspine2] engine {a.engine}, {len(out)} tokens, {st.decode_tps:.1f} tok/s, {st.tokens_per_round:.2f} tokens per check, "
-        f"prompt {len(ids)} tokens in {st.prefill_s:.2f} s, peak {mx.get_peak_memory() / 1e9:.1f} GB"
+        f"prompt {len(ids)} tokens in {st.prefill_s:.2f} s, peak {mx.get_peak_memory() / 1e9:.1f} GB",
+        file=report,
     )
     if a.baseline:
         plain(p.target, warm, 8, eos=p.eos)
@@ -116,7 +159,8 @@ def main() -> None:
         ref = plain(p.target, ids, a.max_tokens, eos=p.eos, stats=sp)
         print(
             f"[plain]   {sp.decode_tps:.1f} tok/s; DSpine2 is {st.decode_tps / max(sp.decode_tps, 1e-9):.2f}x, "
-            f"tokens {'identical' if ref == out else 'differ'}"
+            f"tokens {'identical' if ref == out else 'differ'}",
+            file=report,
         )
 
 
