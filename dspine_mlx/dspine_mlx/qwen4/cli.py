@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 
 
 def parser() -> argparse.ArgumentParser:
@@ -66,6 +66,16 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _write_stream(text: str) -> None:
+    try:
+        print(text, end="", flush=True)
+    except BrokenPipeError:
+        # Stop decoding when the reader exits. Avoid another flush at shutdown.
+        with suppress(BrokenPipeError):
+            sys.stdout.close()
+        raise SystemExit(1) from None
+
+
 def main() -> None:
     ap = parser()
     a = ap.parse_args()
@@ -103,13 +113,16 @@ def main() -> None:
     if a.stream:
         decoder = p.processor.detokenizer
         decoder.reset()
+        written = 0
 
         def emit(tokens):
+            nonlocal written
             for token in tokens:
                 if token not in p.eos:
                     decoder.add_token(token)
             if text := decoder.last_segment:
-                print(text, end="", flush=True)
+                _write_stream(text)
+                written += len(text)
 
         extra["on_tokens"] = emit
 
@@ -130,7 +143,9 @@ def main() -> None:
     )
     if a.stream:
         decoder.finalize()
-        print(decoder.last_segment, flush=True)
+        # The fallback decoder can withhold a segment ending in U+FFFD
+        # even after finalize(). Its full text includes that pending suffix.
+        _write_stream(decoder.text[written:] + "\n")
     else:
         print(p.tokenizer.decode([t for t in out if t not in p.eos]))
     print(
